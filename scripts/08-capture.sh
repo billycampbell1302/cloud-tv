@@ -74,9 +74,23 @@ stop(){
   echo "Proxy removed, mitmproxy stopped. Android is back to normal."
 }
 
+auto(){
+  start
+  echo "== launching Purple =="
+  A shell "su 0 am force-stop com.purple.globemain.player" >/dev/null 2>&1 || true
+  sleep 1
+  A shell "monkey -p com.purple.globemain.player -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1 || true
+  echo
+  echo ">>>>>  In the mirror, PLAY A CHANNEL NOW.  Capturing for 50 seconds...  <<<<<"
+  for i in $(seq 50 -1 1); do printf "\r   %2ds left " "$i"; sleep 1; done
+  echo; echo
+  show
+}
+
 case "${1:-}" in
   start) start ;;
   show)  show ;;
   stop)  stop ;;
-  *) echo "usage: $0 {start|show|stop}" ;;
+  auto)  auto ;;
+  *) echo "usage: $0 {auto|start|show|stop}" ;;
 esac
