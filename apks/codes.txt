@@ -1,0 +1,5 @@
+# Downloader codes (aftv.news). The server resolves each to its APK and installs it.
+# Format:  name  code [fallback codes...]
+# Lines starting with # are ignored. One app per line.
+ibo      9316333 931633
+purple   5732505 1649307 7158416
