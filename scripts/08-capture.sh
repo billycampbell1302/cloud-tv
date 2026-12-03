@@ -17,17 +17,20 @@ ROOTSH(){ A shell "su 0 sh -c '$1'"; }   # run a root shell command in Android
 
 start(){
   mkdir -p "$CAPDIR"
+  chmod 777 "$CAPDIR"            # so the mitmproxy container user can write
   adb connect localhost:5555 >/dev/null 2>&1 || true
 
   echo "== starting mitmproxy =="
   sudo docker rm -f mitmproxy >/dev/null 2>&1 || true
-  sudo docker run -d --name mitmproxy --network "$NET" \
-    -v "$CAPDIR":/home/mitmproxy/.mitmproxy \
+  sudo docker run -d --name mitmproxy --network "$NET" --user root \
+    -v "$CAPDIR":/root/.mitmproxy \
     mitmproxy/mitmproxy mitmdump --set block_global=false \
-    -w /home/mitmproxy/.mitmproxy/flows >/dev/null
+    -w /root/.mitmproxy/flows >/dev/null
   echo "   waiting for CA to generate..."
   for i in $(seq 1 25); do [ -f "$CAPDIR/mitmproxy-ca-cert.pem" ] && break; sleep 1; done
-  [ -f "$CAPDIR/mitmproxy-ca-cert.pem" ] || { echo "!! CA not generated"; exit 1; }
+  if [ ! -f "$CAPDIR/mitmproxy-ca-cert.pem" ]; then
+    echo "!! CA not generated. mitmproxy logs:"; sudo docker logs mitmproxy 2>&1 | tail -15; exit 1
+  fi
   sudo chown "$(id -u):$(id -g)" "$CAPDIR"/* 2>/dev/null || true
 
   MITM_IP=$(sudo docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' mitmproxy)
