@@ -24,4 +24,5 @@ cat <<'EOF'
 2) ./scripts/03-apks.sh          install the apps
 3) ./scripts/04-wsscrcpy.sh      the web mirror
 4) ./scripts/05-tailscale.sh     the tunnel for iPad / Tesla
+5) ./scripts/06-autoupdate.sh    auto-pull future changes from GitHub (run once)
 EOF

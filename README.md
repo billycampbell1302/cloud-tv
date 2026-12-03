@@ -62,11 +62,23 @@ Now browse to `http://<server-ip>:8000` from a device on the same tunnel.
 ./scripts/05-tailscale.sh
 ```
 
+### Phase 5 — auto-update from GitHub (run once)
+```bash
+./scripts/06-autoupdate.sh
+```
+After this, every change pushed to the repo is pulled and applied here
+automatically within ~15 min. You never SSH in to update again.
+
 ---
 
 ## Daily use
-Once built, it all auto-starts on boot. You just open the web page. Nothing to
-touch on any Fire Stick.
+Once built, it all auto-starts on boot and keeps itself updated from GitHub.
+You just open the web page. Nothing to touch on any Fire Stick or the server.
+
+**Pull the latest changes right now** (instead of waiting for the 15-min timer):
+```bash
+cd ~/cloud-tv && ./update.sh
+```
 
 ## Handy commands
 ```bash
