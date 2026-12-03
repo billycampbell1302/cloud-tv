@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Phase 2: auto-download APKs from Downloader codes (apks/codes.txt) and install
-# them into the cloud Android. Also installs any *.apk you placed in apks/.
+# them. Resolves aftv.news code -> (JS page) -> tinyurl -> real APK host.
+# Also installs any *.apk you placed in apks/ manually.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+UA="Mozilla/5.0"
 adb connect localhost:5555 >/dev/null 2>&1 || true
 
 is_apk () {                 # 0 if $1 looks like an APK (zip magic "PK")
@@ -15,12 +17,21 @@ download_code () {          # $1=name  $2..=codes to try in order
   local name="$1"; shift
   local out="apks/${name}.apk"
   if is_apk "$out"; then echo "  $name: already have it"; return 0; fi
+  local code page dest
   for code in "$@"; do
-    echo "  $name: trying code $code ..."
-    curl -fsSL -A "Mozilla/5.0" --max-time 120 -o "$out" "https://aftv.news/${code}" || true
-    if is_apk "$out"; then echo "  $name: downloaded OK (code $code)"; return 0; fi
+    echo "  $name: resolving code $code ..."
+    page=$(curl -fsSL -A "$UA" --max-time 60 "https://aftv.news/${code}" 2>/dev/null) || {
+      echo "    (code page fetch failed)"; continue; }
+    # The real link is the one non-boilerplate URL on the shortener page
+    dest=$(printf '%s' "$page" | grep -oE 'https?://[^"'"'"' <>]+' \
+      | grep -viE 'aftvnews|a\.pub\.network|w3\.org|google|gstatic|schema|jquery|bootstrap|cloudflare|fontawesome|twitter|facebook|/cdn-cgi/' \
+      | head -1)
+    [ -z "$dest" ] && { echo "    (no destination link found)"; continue; }
+    echo "    -> $dest"
+    curl -fsSL -A "$UA" --max-time 300 -o "$out" "$dest" || true   # follows tinyurl -> host
+    if is_apk "$out"; then echo "  $name: downloaded OK ($(du -h "$out" | cut -f1))"; return 0; fi
   done
-  echo "  !! $name: no code produced a valid APK"; rm -f "$out"; return 1
+  echo "  !! $name: could not fetch a valid APK"; rm -f "$out"; return 1
 }
 
 echo "== downloading APKs from codes.txt =="
