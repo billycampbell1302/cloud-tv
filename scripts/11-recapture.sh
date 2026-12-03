@@ -77,6 +77,7 @@ IPTV_USER=$USER
 IPTV_PASS=$PASS
 EOF
 sudo chmod 600 "$IPTV_ENV"
+sudo chown "$(id -un)":"$(id -gn)" "$IPTV_ENV" 2>/dev/null || true
 
 LOG "restarting player with new creds"
 docker compose up -d player >/dev/null 2>&1

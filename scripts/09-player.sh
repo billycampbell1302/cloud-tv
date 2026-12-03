@@ -95,6 +95,10 @@ else
 fi
 
 # ------------------------------------------------------------- bring it up
+# docker compose reads the env_files as THIS user, so they must be owned by it
+# (kept at 600 — still private, just not root-only).
+sudo chown "$(id -un)":"$(id -gn)" "$IPTV_ENV" "$VPN_ENV" 2>/dev/null || true
+
 echo "== building & starting gluetun (VPN) + player"
 docker compose up -d --build gluetun player
 
