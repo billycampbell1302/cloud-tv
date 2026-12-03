@@ -54,12 +54,12 @@ show(){
   pull_flows
   [ -f "$CAPDIR/flows" ] || { echo "no capture yet"; exit 0; }
   echo "== stream-like URLs =="
-  strings "$CAPDIR/flows" | grep -aoE 'https?://[^"'"'"' <>]+' \
+  tr -c '[:print:]' '\n' < "$CAPDIR/flows" | grep -aoE 'https?://[^"'"'"' <>]+' \
     | grep -aiE 'm3u8|\.ts([?/]|$)|get\.php|player_api|/live/|/movie/|/series/|/stream|\.mpd|token=|auth' \
     | grep -aivE 'google|gstatic|schemas\.android|crashlytics|firebase' | sort -u | head -60
   echo
   echo "== all hosts contacted =="
-  strings "$CAPDIR/flows" | grep -aoE 'https?://[^/"'"'"' <>]+' | sort | uniq -c | sort -rn | head -20
+  tr -c '[:print:]' '\n' < "$CAPDIR/flows" | grep -aoE 'https?://[^/"'"'"' <>]+' | sort | uniq -c | sort -rn | head -20
 }
 
 stop(){
