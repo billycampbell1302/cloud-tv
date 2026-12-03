@@ -1,0 +1,28 @@
+services:
+  redroid:
+    image: redroid/redroid:13.0.0-latest
+    container_name: redroid
+    privileged: true
+    restart: unless-stopped
+    volumes:
+      - ./redroid-data:/data
+    ports:
+      - "5555:5555"          # ADB
+    command:
+      - androidboot.redroid_width=1280
+      - androidboot.redroid_height=720
+      - androidboot.redroid_dpi=240
+      - androidboot.redroid_fps=30
+      - androidboot.redroid_gpu_mode=guest   # software rendering (no GPU on free tier)
+
+  ws-scrcpy:
+    build: ./ws-scrcpy
+    container_name: ws-scrcpy
+    restart: unless-stopped
+    depends_on:
+      - redroid
+    environment:
+      - REDROID_HOST=redroid
+      - REDROID_PORT=5555
+    ports:
+      - "8000:8000"          # web UI

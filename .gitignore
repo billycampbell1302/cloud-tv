@@ -1,0 +1,4 @@
+# Never commit the proprietary APKs or Android data
+apks/*.apk
+redroid-data/
+*.log
