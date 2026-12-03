@@ -22,10 +22,10 @@ start(){
 
   echo "== starting mitmproxy =="
   sudo docker rm -f mitmproxy >/dev/null 2>&1 || true
-  sudo docker run -d --name mitmproxy --network "$NET" --user root \
-    -v "$CAPDIR":/root/.mitmproxy \
+  sudo docker run -d --name mitmproxy --network "$NET" \
+    -v "$CAPDIR":/home/mitmproxy/.mitmproxy \
     mitmproxy/mitmproxy mitmdump --set block_global=false \
-    -w /root/.mitmproxy/flows >/dev/null
+    -w /home/mitmproxy/.mitmproxy/flows >/dev/null
   echo "   waiting for CA to generate..."
   for i in $(seq 1 25); do [ -f "$CAPDIR/mitmproxy-ca-cert.pem" ] && break; sleep 1; done
   if [ ! -f "$CAPDIR/mitmproxy-ca-cert.pem" ]; then
