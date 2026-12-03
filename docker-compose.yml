@@ -6,6 +6,7 @@ services:
     restart: unless-stopped
     volumes:
       - ./redroid-data:/data
+      - /dev/binderfs:/dev/binderfs   # binder devices for Android
     ports:
       - "5555:5555"          # ADB
     command:

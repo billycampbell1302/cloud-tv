@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 1a: Docker + the kernel module Android needs (binder).
+# Phase 1a: Docker + binder (via binderfs, which this Oracle kernel uses).
 set -euo pipefail
 
 echo "== updating apt =="
@@ -11,34 +11,47 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 sudo usermod -aG docker "$USER" || true
 
-echo "== installing kernel modules-extra (contains binder) =="
-sudo apt-get install -y "linux-modules-extra-$(uname -r)" || {
-  echo "!! Could not install linux-modules-extra-$(uname -r)."
-  echo "   Run: uname -r   and tell Claude the exact kernel version."
-}
-
-echo "== loading the binder module =="
-sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || {
-  echo "!! modprobe binder_linux failed."
-  echo "   This is the step most likely to need a tweak on Oracle's kernel."
-  echo "   Run 'dmesg | tail -20' and send the output to Claude."
-  exit 1
-}
-
-echo "== making it load on every boot =="
+echo "== ensuring binder_linux loads on boot =="
 echo "binder_linux" | sudo tee /etc/modules-load.d/binder.conf >/dev/null
-echo 'options binder_linux devices="binder,hwbinder,vndbinder"' | sudo tee /etc/modprobe.d/binder.conf >/dev/null
+sudo modprobe binder_linux 2>/dev/null || true
+
+echo "== installing binderfs mount service (persists across reboots) =="
+# This kernel ships binder as a module WITH binderfs, and
+# CONFIG_ANDROID_BINDER_DEVICES is empty, so devices only appear once
+# binderfs is mounted. Do it on every boot, before Docker starts.
+sudo tee /etc/systemd/system/binderfs.service >/dev/null <<'EOF'
+[Unit]
+Description=Mount binderfs for Android (Redroid)
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=docker.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/sbin/modprobe binder_linux
+ExecStartPre=/bin/mkdir -p /dev/binderfs
+ExecStart=/bin/mount -t binder binder /dev/binderfs
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable binderfs.service
+
+echo "== mounting binderfs now =="
+if ! mountpoint -q /dev/binderfs; then
+  sudo mkdir -p /dev/binderfs
+  sudo mount -t binder binder /dev/binderfs
+fi
 
 echo
 echo "== check =="
-if ls /dev/binder* >/dev/null 2>&1 || [ -d /dev/binderfs ]; then
-  echo "OK  binder is present:"
-  ls -la /dev/binder* 2>/dev/null || ls -la /dev/binderfs 2>/dev/null || true
+if [ -e /dev/binderfs/binder-control ]; then
+  echo "OK  binderfs mounted:"
+  ls -la /dev/binderfs
   echo
   echo "Phase 1a done. Next: ./scripts/02-redroid.sh"
-  echo "(You may need to log out/in once for the docker group to apply —"
-  echo " or just prefix docker commands with sudo for now.)"
+  echo "(Prefix docker commands with sudo for now, or log out/in for the group.)"
 else
-  echo "!! binder devices not visible yet. Send 'dmesg | tail -20' to Claude."
+  echo "!! binderfs not available. Send 'sudo dmesg | tail -20' to Claude."
   exit 1
 fi
