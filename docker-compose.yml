@@ -1,29 +1,58 @@
 services:
+  # ---- VPN: all streaming egress goes through here, with a killswitch ----
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    restart: unless-stopped
+    env_file:
+      - /etc/cloud-tv/vpn.env       # WireGuard creds (NOT in git)
+    ports:
+      - "127.0.0.1:8100:8100"       # player UI, exposed via the VPN netns to localhost only
+    # gluetun ships its own HEALTHCHECK; no override needed.
+
+  # ---- native HLS player + stream proxy (shares gluetun's network) ----
+  player:
+    build: ./player
+    container_name: player
+    restart: unless-stopped
+    network_mode: "service:gluetun"  # every outbound request exits via the VPN
+    env_file:
+      - /etc/cloud-tv/iptv.env       # portal + login (NOT in git)
+    depends_on:
+      - gluetun
+
+  # ---- Android re-discovery probe (only runs during self-heal) ----
   redroid:
     image: redroid/redroid:13.0.0-latest
     container_name: redroid
     privileged: true
     restart: unless-stopped
+    profiles: ["probe"]
     volumes:
       - ./redroid-data:/data
-      - /dev/binderfs:/dev/binderfs   # binder devices for Android
+      - /dev/binderfs:/dev/binderfs
     ports:
-      - "5555:5555"          # ADB
+      - "5555:5555"
     command:
       - androidboot.redroid_width=1280
       - androidboot.redroid_height=720
       - androidboot.redroid_dpi=240
       - androidboot.redroid_fps=30
-      - androidboot.redroid_gpu_mode=guest   # software rendering (no GPU on free tier)
+      - androidboot.redroid_gpu_mode=guest
 
   ws-scrcpy:
     build: ./ws-scrcpy
     container_name: ws-scrcpy
     restart: unless-stopped
+    profiles: ["probe"]
     depends_on:
       - redroid
     environment:
       - REDROID_HOST=redroid
       - REDROID_PORT=5555
     ports:
-      - "8000:8000"          # web UI
+      - "8000:8000"

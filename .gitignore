@@ -4,3 +4,10 @@ redroid-data/
 *.log
 
 capture/
+
+# python cache
+__pycache__/
+*.pyc
+
+# cred backups
+*.bak.*
