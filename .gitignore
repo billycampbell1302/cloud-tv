@@ -2,3 +2,5 @@
 apks/*.apk
 redroid-data/
 *.log
+
+capture/
