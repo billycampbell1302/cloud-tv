@@ -239,20 +239,21 @@ def _cats(action):
 
 # ---- LIVE -------------------------------------------------------------------
 def _build_live():
+    """One entry per channel, Sky-numbered and ordered, junk removed; every
+    provider version of a channel kept as a switchable source (best first)."""
+    import channels
     cats = _cats("get_live_categories")
-    out = []
-    for s in _api("get_live_streams"):
-        name = (s.get("name") or "").strip()
-        cat = cats.get(str(s.get("category_id")), "Other")
-        if not _keep(name, cat):
-            continue
-        out.append({"id": s.get("stream_id"), "name": name,
-                    "logo": s.get("stream_icon") or "", "cat": cat,
-                    "num": s.get("num")})
-    out.sort(key=lambda x: (x["cat"].lower(),
-                            x["num"] if isinstance(x["num"], int) else 1e9,
-                            x["name"].lower()))
-    return out
+    cfg = _load_prefs_raw()
+    return channels.build(_api("get_live_streams"), cats, _keep,
+                          regions=tuple(cfg.get("regions", ("east", "anglia", "london"))),
+                          uk_only=cfg.get("uk_only", True))
+
+def _load_prefs_raw():
+    try:
+        with open("/etc/cloud-tv/prefs.json") as f:
+            return json.load(f)
+    except Exception:
+        return {}
 
 @app.route("/api/live")
 def api_live():
@@ -279,11 +280,32 @@ def api_vod_cats():
     except Exception as e:
         return jsonify({"error": str(e)}), 502
 
+_T_PREFIX = re.compile(r"^\s*(?:(?:4k|uhd|fhd|hd|sd|en|eng|uk|us|multi(?:-?sub)?|vip|top|new)\s*[-|:»–]\s*)+", re.I)
+_T_TAGS = re.compile(r"\s*[\[(](?:4k|uhd|fhd|hd|hevc|h\.?265|multi[- ]?sub(?:s)?|subs?|en|eng|english|dual audio)[\])]\s*", re.I)
+_T_TAIL = re.compile(r"\s+(?:4k|uhd|hevc|h\.?265|fhd)\s*$", re.I)
+
+def clean_title(n):
+    t = _T_TAIL.sub("", _T_TAGS.sub(" ", _T_PREFIX.sub("", n or ""))).strip(" -|")
+    return re.sub(r"\s{2,}", " ", t) or (n or "").strip()
+
+def title_key(n):
+    return re.sub(r"[^a-z0-9]+", " ", clean_title(n).lower()).strip()
+
+def _dedupe(items):
+    seen, out = set(), []
+    for x in items:
+        k = title_key(x.get("name", ""))
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(x)
+    return out
+
 def _vod_item(s, cat=""):
     sid = s.get("stream_id")
     ext = s.get("container_extension") or "mp4"
     VOD_EXT[str(sid)] = ext
-    return {"id": sid, "name": (s.get("name") or "").strip(),
+    return {"id": sid, "name": clean_title(s.get("name")),
             "logo": s.get("stream_icon") or s.get("cover") or "",
             "ext": ext, "rating": s.get("rating") or "",
             "added": s.get("added") or "", "cat": cat}
@@ -315,7 +337,8 @@ GENRES = [
 
 def _rails_from(items, extra_family=True):
     rails = []
-    rails.append({"title": "⭐ New", "items": _recent_sort(items)[:24]})
+    items = _dedupe(_recent_sort(items))
+    rails.append({"title": "⭐ New", "items": items[:24]})
     if extra_family:
         fam = [x for x in items if is_kids(x["name"], x.get("cat", ""))]
         if fam:
@@ -352,7 +375,7 @@ def api_vod():
     q = request.args.get("q", "").strip().lower()
     try:
         if q:
-            return jsonify(_gate([x for x in _all_vod() if q in x["name"].lower()])[:120])
+            return jsonify(_dedupe(_gate([x for x in _all_vod() if q in x["name"].lower()]))[:120])
         if cat == "__new__":
             return jsonify(_gate(_recent_sort(_all_vod()))[:150])
         if cat == "__family__":
@@ -382,7 +405,7 @@ def api_series_cats():
         return jsonify({"error": str(e)}), 502
 
 def _series_item(s, cat=""):
-    return {"id": s.get("series_id"), "name": (s.get("name") or "").strip(),
+    return {"id": s.get("series_id"), "name": clean_title(s.get("name")),
             "logo": s.get("cover") or "", "rating": s.get("rating") or "",
             "added": s.get("last_modified") or s.get("added") or "",
             "plot": (s.get("plot") or "")[:300], "cat": cat, "series": True}
@@ -415,7 +438,7 @@ def api_series():
     q = request.args.get("q", "").strip().lower()
     try:
         if q:
-            return jsonify(_gate([x for x in _all_series() if q in x["name"].lower()])[:120])
+            return jsonify(_dedupe(_gate([x for x in _all_series() if q in x["name"].lower()]))[:120])
         if cat == "__new__":
             return jsonify(_gate(_recent_sort(_all_series()))[:150])
         if cat == "__family__":
@@ -448,6 +471,8 @@ def api_series_info():
             eid = str(ep.get("id"))
             ext = ep.get("container_extension") or "mp4"
             EP_EXT[eid] = ext
+            if isinstance(ep.get("info"), dict):
+                _note_media("episode", eid, ep["info"])
             season.append({"id": ep.get("id"),
                            "title": ep.get("title") or f"Episode {ep.get('episode_num')}",
                            "ext": ext, "num": ep.get("episode_num")})
@@ -465,6 +490,16 @@ def api_series_info():
     return jsonify({"info": raw, "meta": meta, "seasons": seasons})
 
 # ---- LIVE playback (HLS, rewritten) -----------------------------------------
+import logging, subprocess, shutil, signal
+log = logging.getLogger("cloudtv")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+class Upstream(Exception):
+    """Provider refused or sent nothing playable. reason: offline|refused|unreachable"""
+    def __init__(self, code, reason):
+        super().__init__(f"{reason} ({code})")
+        self.code, self.reason = code, reason
+
 def _rewrite(text, base):
     lines = []
     for line in text.splitlines():
@@ -484,17 +519,35 @@ def _rewrite(text, base):
     return "\n".join(lines) + "\n"
 
 def _manifest(url):
-    r = S.get(url, timeout=25, allow_redirects=True); r.raise_for_status(); _allow(r.url)
-    return _rewrite(r.text, r.url)
+    try:
+        r = S.get(url, timeout=20, allow_redirects=True)
+    except Exception:
+        raise Upstream(0, "unreachable")
+    if r.status_code != 200:
+        raise Upstream(r.status_code, "refused")
+    txt = r.text
+    # some dead channels answer 200 with "Cannot read /home/.../123_.m3u8"
+    if not txt.lstrip().startswith("#EXTM3U") or "#EXTINF" not in txt and "#EXT-X-STREAM-INF" not in txt:
+        raise Upstream(r.status_code, "offline")
+    _allow(r.url)
+    return _rewrite(txt, r.url)
+
+def _hls_fail(e, what):
+    reason = e.reason if isinstance(e, Upstream) else "unreachable"
+    code = e.code if isinstance(e, Upstream) else 0
+    log.warning("playback %s failed: %s (%s)", what, reason, code)
+    return Response("#EXTM3U\n", status=502, mimetype="application/vnd.apple.mpegurl",
+                    headers={"X-Reason": reason, "X-Upstream": str(code), "Cache-Control": "no-store"})
 
 @app.route("/play/<int:stream_id>.m3u8")
 def play(stream_id):
+    _stop_all()   # one stream at a time: the plan allows a single connection
     url = f"{PORTAL}/live/{quote(USER, safe='')}/{quote(PASS, safe='')}/{stream_id}.m3u8"
     try:
         return Response(_manifest(url), mimetype="application/vnd.apple.mpegurl",
                         headers={"Cache-Control": "no-store"})
     except Exception as e:
-        return Response(f"# {e}\n", status=502, mimetype="application/vnd.apple.mpegurl")
+        return _hls_fail(e, f"live {stream_id}")
 
 @app.route("/play/raw.m3u8")
 def play_raw():
@@ -505,7 +558,7 @@ def play_raw():
         return Response(_manifest(u), mimetype="application/vnd.apple.mpegurl",
                         headers={"Cache-Control": "no-store"})
     except Exception as e:
-        return Response(f"# {e}\n", status=502, mimetype="application/vnd.apple.mpegurl")
+        return _hls_fail(e, "sub-playlist")
 
 @app.route("/seg")
 def seg():
@@ -514,8 +567,11 @@ def seg():
         abort(403)
     try:
         up = S.get(u, timeout=25, stream=True, allow_redirects=True)
-    except Exception as e:
-        return Response(f"segment error: {e}", status=502)
+    except Exception:
+        return Response(b"", status=502, headers={"X-Reason": "unreachable"})
+    if up.status_code >= 400:
+        up.close()
+        return Response(b"", status=502, headers={"X-Reason": "refused", "X-Upstream": str(up.status_code)})
     ct = up.headers.get("Content-Type", "video/mp2t")
     def gen():
         try:
@@ -526,18 +582,305 @@ def seg():
     return Response(gen(), mimetype=ct,
                     headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
 
-# ---- VOD / episode playback (progressive mp4/mkv, with Range) ---------------
-def _range_proxy(url):
+# ---- account: how many streams the plan allows / has in use ------------------
+@app.route("/api/account")
+def api_account():
+    def b():
+        r = S.get(f"{PORTAL}/player_api.php", params={"username": USER, "password": PASS}, timeout=15)
+        ui = (r.json() or {}).get("user_info", {})
+        num = lambda v: int(v) if str(v).isdigit() else None
+        return {"max": num(ui.get("max_connections")), "active": num(ui.get("active_cons")),
+                "status": ui.get("status"), "exp": ui.get("exp_date")}
+    try:
+        return jsonify(_cached("account", 15, b))
+    except Exception:
+        return jsonify({})
+
+# ---- films & episodes ---------------------------------------------------------
+# Browsers (iPad especially) can't play .mkv/.avi, and Chrome/Tesla can't play
+# AC-3/DTS audio. Those are repackaged on the box: video copied untouched (no
+# re-encode, faster than real time), audio converted to AAC, served as HLS.
+# MP4s with friendly codecs play directly with full seeking.
+DIRECT_EXT = {"mp4", "m4v", "mov"}
+REMUX_DIR = os.path.join(os.environ.get("DATA_DIR", "/data"), "remux")
+REMUX_MAX_BYTES = int(os.environ.get("REMUX_MAX_GB", "15")) * 1024 ** 3
+_jobs = {}
+_jobs_lock = threading.Lock()
+MEDIA = {}   # "movie:ID"/"episode:ID" -> {"v","a","dur"}
+
+def _movie_ext(vid):
+    ext = VOD_EXT.get(str(vid))
+    if not ext:
+        try:
+            info = _api("get_vod_info", vod_id=vid)
+            ext = (info.get("movie_data", {}) or {}).get("container_extension") or "mp4"
+            VOD_EXT[str(vid)] = ext
+            _note_media("movie", vid, info.get("info") or {})
+        except Exception:
+            ext = "mp4"
+    return ext
+
+def _vod_url(kind, vid):
+    if kind == "movie":
+        ext = _movie_ext(vid)
+        return f"{PORTAL}/movie/{quote(USER, safe='')}/{quote(PASS, safe='')}/{vid}.{ext}", ext
+    ext = EP_EXT.get(str(vid), "mp4")
+    return f"{PORTAL}/series/{quote(USER, safe='')}/{quote(PASS, safe='')}/{vid}.{ext}", ext
+
+def _note_media(kind, vid, info):
+    """Xtream info blocks carry codec + duration, saving a probe connection."""
+    v = ((info.get("video") or {}).get("codec_name") or "").lower() if isinstance(info.get("video"), dict) else ""
+    a = ((info.get("audio") or {}).get("codec_name") or "").lower() if isinstance(info.get("audio"), dict) else ""
+    try:
+        dur = float(info.get("duration_secs") or 0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if v or a or dur:
+        MEDIA[f"{kind}:{vid}"] = {"v": v, "a": a, "dur": dur}
+
+def _probe(url):
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-user_agent", UA,
+                              "-show_entries", "format=duration:stream=codec_type,codec_name",
+                              "-of", "json", url], capture_output=True, timeout=30)
+        j = json.loads(out.stdout or b"{}")
+    except Exception:
+        return {"v": "", "a": "", "dur": 0.0}
+    st = j.get("streams", [])
+    return {"v": next((x.get("codec_name", "") for x in st if x.get("codec_type") == "video"), ""),
+            "a": next((x.get("codec_name", "") for x in st if x.get("codec_type") == "audio"), ""),
+            "dur": float((j.get("format") or {}).get("duration") or 0)}
+
+def _media(kind, vid, url):
+    k = f"{kind}:{vid}"
+    m = MEDIA.get(k)
+    if not m or not m.get("v"):
+        m = _probe(url)
+        MEDIA[k] = m
+    return m
+
+def _stop_all(keep=None):
+    with _jobs_lock:
+        for key, j in list(_jobs.items()):
+            if key == keep:
+                continue
+            p = j["proc"]
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except Exception:
+                    pass
+                log.info("stopped remux %s", key)
+            _jobs.pop(key, None)
+
+def _touch(d):
+    try:
+        os.utime(d, None)
+    except Exception:
+        pass
+
+def _remux(kind, vid, start, url, m):
+    key = f"{'movie' if kind == 'movie' else 'ep'}-{int(vid)}-{int(start)}"
+    d = os.path.join(REMUX_DIR, key)
+    idx = os.path.join(d, "index.m3u8")
+    _stop_all(keep=key)
+    with _jobs_lock:
+        j = _jobs.get(key)
+        if j and j["proc"].poll() is None:
+            j["last"] = time.time(); _touch(d)
+            return key, d
+        try:
+            if "#EXT-X-ENDLIST" in open(idx).read():
+                _touch(d)
+                return key, d            # already fully repackaged
+        except Exception:
+            pass
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d, exist_ok=True)
+        hevc = m.get("v") in ("hevc", "h265")
+        cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+               "-user_agent", UA, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+        if start > 0:
+            cmd += ["-ss", str(int(start))]
+        cmd += ["-i", url, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy"]
+        if hevc:
+            cmd += ["-tag:v", "hvc1"]
+        cmd += (["-c:a", "copy"] if m.get("a") == "aac" else ["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
+        cmd += ["-sn", "-dn", "-f", "hls", "-hls_time", "6", "-hls_list_size", "0",
+                "-hls_playlist_type", "event", "-hls_segment_type", "fmp4",
+                "-hls_fmp4_init_filename", "init.mp4",
+                "-hls_segment_filename", os.path.join(d, "seg%05d.m4s"),
+                "-hls_flags", "independent_segments+temp_file", idx]
+        errlog = open(os.path.join(d, "ffmpeg.log"), "wb")
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errlog, start_new_session=True)
+        _jobs[key] = {"proc": proc, "dir": d, "last": time.time()}
+        log.info("remux start %s (video %s, audio %s, from %ss)", key, m.get("v") or "?", m.get("a") or "?", int(start))
+    return key, d
+
+def _wait_ready(key, d, timeout=30):
+    idx = os.path.join(d, "index.m3u8")
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            if "#EXTINF" in open(idx).read():
+                return True
+        except Exception:
+            pass
+        j = _jobs.get(key)
+        if j and j["proc"].poll() is not None:
+            try:
+                return "#EXTINF" in open(idx).read()
+            except Exception:
+                return False
+        time.sleep(0.4)
+    return False
+
+@app.route("/api/vodplay")
+def api_vodplay():
+    """Decide how a film/episode plays on this device; start repackaging if needed."""
+    kind = "movie" if request.args.get("kind") == "movie" else "episode"
+    vid = request.args.get("id", "")
+    if not vid.isdigit():
+        abort(400)
+    try:
+        start = max(0, int(float(request.args.get("start", "0") or 0)))
+    except ValueError:
+        start = 0
+    apple = request.args.get("hevc") == "1"     # Safari can decode HEVC and Dolby audio
+    series = request.args.get("series", "")
+    if kind == "episode" and vid not in EP_EXT and series.isdigit():
+        try:   # e.g. resuming from Continue watching after a restart: learn this episode's file type
+            for eps in (_api("get_series_info", series_id=series).get("episodes") or {}).values():
+                for ep in eps:
+                    EP_EXT[str(ep.get("id"))] = ep.get("container_extension") or "mp4"
+                    if isinstance(ep.get("info"), dict):
+                        _note_media("episode", str(ep.get("id")), ep["info"])
+        except Exception:
+            pass
+    url, ext = _vod_url(kind, vid)
+    m = _media(kind, vid, url)
+    v, a = m.get("v", ""), m.get("a", "")
+    direct_codecs = (v in ("", "h264", "avc", "avc1") or (apple and v in ("hevc", "h265"))) and \
+                    (a in ("", "aac", "mp3") or (apple and a in ("ac3", "eac3")))
+    if ext.lower() in DIRECT_EXT and direct_codecs:
+        _stop_all()
+        return jsonify({"mode": "direct", "url": f"/{'movie' if kind == 'movie' else 'episode'}/{vid}",
+                        "duration": m.get("dur", 0), "offset": 0})
+    hint = "hevc" if v in ("hevc", "h265") and not apple else ""
+    if start > 0:   # already fully repackaged from the beginning? reuse it and seek
+        full = f"{'movie' if kind == 'movie' else 'ep'}-{int(vid)}-0"
+        try:
+            if "#EXT-X-ENDLIST" in open(os.path.join(REMUX_DIR, full, "index.m3u8")).read():
+                _stop_all()
+                _touch(os.path.join(REMUX_DIR, full))
+                return jsonify({"mode": "hls", "url": f"/vod/{full}/index.m3u8", "offset": 0,
+                                "seek": start, "duration": m.get("dur", 0), "hint": hint})
+        except Exception:
+            pass
+    key, d = _remux(kind, vid, start, url, m)
+    if not _wait_ready(key, d):
+        try:
+            tail = open(os.path.join(d, "ffmpeg.log"), "rb").read()[-300:].decode(errors="ignore")
+        except Exception:
+            tail = ""
+        log.warning("remux %s produced nothing: %s", key, tail.replace(PASS, "***") if PASS else tail)
+        _stop_all()
+        return jsonify({"error": "This title won't start right now.", "reason": "offline"}), 502
+    return jsonify({"mode": "hls", "url": f"/vod/{key}/index.m3u8", "offset": start,
+                    "duration": m.get("dur", 0), "hint": hint})
+
+_KEY_RE = re.compile(r"^(movie|ep)-\d+-\d+$")
+_FILE_RE = re.compile(r"^(init\.mp4|seg\d{5}\.m4s)$")
+
+@app.route("/vod/<key>/index.m3u8")
+def vod_index(key):
+    if not _KEY_RE.match(key):
+        abort(404)
+    d = os.path.join(REMUX_DIR, key)
+    try:
+        txt = open(os.path.join(d, "index.m3u8")).read()
+    except Exception:
+        abort(404)
+    j = _jobs.get(key)
+    if j:
+        j["last"] = time.time()
+    _touch(d)
+    # start at the beginning of what we've made, not the "live edge"
+    if "#EXT-X-START" not in txt:
+        txt = txt.replace("#EXTM3U", "#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES", 1)
+    return Response(txt, mimetype="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"})
+
+@app.route("/vod/<key>/<fname>")
+def vod_file(key, fname):
+    if not _KEY_RE.match(key) or not _FILE_RE.match(fname):
+        abort(404)
+    path = os.path.join(REMUX_DIR, key, fname)
+    if not os.path.exists(path):
+        abort(404)
+    j = _jobs.get(key)
+    if j:
+        j["last"] = time.time()
+    return send_file(path, mimetype="video/mp4" if fname.endswith(".mp4") else "video/iso.segment",
+                     max_age=3600, conditional=True)
+
+@app.route("/api/stop", methods=["POST", "GET"])
+def api_stop():
+    _stop_all()
+    return ("", 204)
+
+def _janitor():
+    while True:
+        time.sleep(30)
+        try:
+            now = time.time()
+            with _jobs_lock:
+                for key, j in list(_jobs.items()):
+                    if j["proc"].poll() is None and now - j["last"] > 150:
+                        try:
+                            os.killpg(j["proc"].pid, signal.SIGTERM)
+                        except Exception:
+                            pass
+                        _jobs.pop(key, None)
+                        log.info("remux %s idle, stopped", key)
+                active = {j["dir"] for j in _jobs.values()}
+            if not os.path.isdir(REMUX_DIR):
+                continue
+            dirs = []
+            for n in os.listdir(REMUX_DIR):
+                p = os.path.join(REMUX_DIR, n)
+                if not os.path.isdir(p) or p in active:
+                    continue
+                size = sum(os.path.getsize(os.path.join(p, f)) for f in os.listdir(p))
+                dirs.append((os.path.getmtime(p), size, p))
+            dirs.sort()
+            total = sum(x[1] for x in dirs)
+            for mt, size, p in dirs:
+                if now - mt > 12 * 3600 or total > REMUX_MAX_BYTES:
+                    shutil.rmtree(p, ignore_errors=True)
+                    total -= size
+        except Exception as e:
+            log.warning("janitor: %s", e)
+
+threading.Thread(target=_janitor, daemon=True).start()
+
+# direct play (MP4 with friendly codecs) keeps native seeking via Range
+def _range_proxy(url, what):
     _allow(url)
     fwd = {}
     if request.headers.get("Range"):
         fwd["Range"] = request.headers["Range"]
     try:
         up = S.get(url, headers=fwd, timeout=30, stream=True, allow_redirects=True)
-    except Exception as e:
-        return Response(f"vod error: {e}", status=502)
-    status = up.status_code
+    except Exception:
+        log.warning("direct %s unreachable", what)
+        return Response(b"", status=502, headers={"X-Reason": "unreachable"})
+    if up.status_code >= 400:
+        up.close()
+        log.warning("direct %s refused (%s)", what, up.status_code)
+        return Response(b"", status=502, headers={"X-Reason": "refused", "X-Upstream": str(up.status_code)})
     ct = up.headers.get("Content-Type", "video/mp4")
+    if ct.startswith("text/") or ct == "application/octet-stream":
+        ct = "video/mp4"
     hdrs = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
     for h in ("Content-Range", "Content-Length"):
         if h in up.headers:
@@ -548,26 +891,19 @@ def _range_proxy(url):
                 if c: yield c
         finally:
             up.close()
-    return Response(gen(), status=status, mimetype=ct, headers=hdrs)
+    return Response(gen(), status=up.status_code, mimetype=ct, headers=hdrs)
 
 @app.route("/movie/<int:vid>")
 def movie(vid):
-    ext = VOD_EXT.get(str(vid))
-    if not ext:
-        try:
-            info = _api("get_vod_info", vod_id=vid)
-            ext = (info.get("movie_data", {}) or {}).get("container_extension") or "mp4"
-            VOD_EXT[str(vid)] = ext
-        except Exception:
-            ext = "mp4"
-    url = f"{PORTAL}/movie/{quote(USER, safe='')}/{quote(PASS, safe='')}/{vid}.{ext}"
-    return _range_proxy(url)
+    _stop_all()
+    url, _ = _vod_url("movie", vid)
+    return _range_proxy(url, f"movie {vid}")
 
 @app.route("/episode/<int:eid>")
 def episode(eid):
-    ext = EP_EXT.get(str(eid), "mp4")
-    url = f"{PORTAL}/series/{quote(USER, safe='')}/{quote(PASS, safe='')}/{eid}.{ext}"
-    return _range_proxy(url)
+    _stop_all()
+    url, _ = _vod_url("episode", eid)
+    return _range_proxy(url, f"episode {eid}")
 
 # ---- image proxy: resize + cache on the box, fetched through the VPN --------
 # Fixes http logos breaking on the https page, keeps image requests off your
@@ -634,6 +970,7 @@ def api_vod_info():
         d = _api("get_vod_info", vod_id=vid) or {}
         info = d.get("info") or {}
         md = d.get("movie_data") or {}
+        _note_media("movie", vid, info)
         if md.get("container_extension"):
             VOD_EXT[vid] = md["container_extension"]
         bd = info.get("backdrop_path") or []
@@ -725,7 +1062,7 @@ def _kids_only():
 def _gate(items):
     """Restrict to kids content when a kids profile is active."""
     if _kids_only():
-        return [x for x in items if is_kids(x.get("name", ""), x.get("cat", ""))]
+        return [x for x in items if x.get("g") == "Kids" or is_kids(x.get("name", ""), x.get("cat", ""))]
     return items
 
 @app.route("/api/profiles", methods=["GET", "POST"])
@@ -830,6 +1167,45 @@ def api_progress_save():
         _save_prog(pid, p)
     return ("", 204)
 
+# ---- favourites (My list + starred channels), per profile -------------------
+def _fav_path(pid):
+    return os.path.join(DATA_DIR, f"favs_{pid}.json")
+
+def _load_favs(pid):
+    try:
+        with open(_fav_path(pid)) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+@app.route("/api/favs", methods=["GET", "POST"])
+def api_favs():
+    pid = _pid()
+    if request.method == "GET":
+        return jsonify(_load_favs(pid))
+    d = request.get_json(force=True, silent=True) or {}
+    kind, cid = d.get("kind"), d.get("id")
+    if kind not in ("movie", "series", "live") or cid in (None, ""):
+        return jsonify({"error": "bad favourite"}), 400
+    key = f"{kind}:{cid}"
+    with _io_lock:
+        favs = _load_favs(pid)
+        if d.get("on", True):
+            favs[key] = {"kind": kind, "id": cid, "name": str(d.get("name", ""))[:120],
+                         "logo": d.get("logo", ""), "cat": d.get("cat", ""), "t": int(time.time()),
+                         "series": kind == "series"}
+        else:
+            favs.pop(key, None)
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = _fav_path(pid) + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(favs, f)
+            os.replace(tmp, _fav_path(pid))
+        except Exception:
+            pass
+    return jsonify(favs)
+
 @app.route("/api/progress_all")
 def api_progress_all():
     return jsonify(_load_prog(_pid()))
@@ -869,6 +1245,15 @@ def _reco(kind, pid):
     rails = []
     if cont:
         rails.append({"title": "▶ Continue Watching", "items": cont})
+    favs = sorted((f for f in _load_favs(pid).values() if f.get("kind") == want),
+                  key=lambda f: f.get("t", 0), reverse=True)
+    if favs:
+        mine = []
+        for f in favs:
+            base = byid.get(str(f["id"]))
+            mine.append(dict(base) if base else {"id": f["id"], "name": f["name"], "logo": f.get("logo", ""),
+                                                 "cat": f.get("cat", ""), "series": want == "series"})
+        rails.append({"title": "♥ My list", "items": mine})
     if not hist:
         return rails
 

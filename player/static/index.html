@@ -72,6 +72,13 @@
         <div id="sheetMeta" class="meta"></div>
         <div class="sheet-actions">
           <button id="sheetPlay" class="btn-primary"></button>
+          <button id="sheetRestart" class="btn-ghost" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v4.5h4.5"/></svg><span>From the start</span>
+          </button>
+          <button id="sheetFav" class="btn-ghost round" aria-pressed="false" aria-label="Add to my list" title="My list">
+            <svg class="i-add" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            <svg class="i-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
+          </button>
         </div>
         <p id="sheetPlot" class="plot"></p>
         <p id="sheetCast" class="cast"></p>
@@ -92,7 +99,14 @@
         <div id="nowName"></div>
         <div id="nowSub"></div>
       </div>
+      <div class="src-wrap">
+        <button id="srcBtn" class="pill glass" aria-haspopup="true" aria-expanded="false" hidden></button>
+        <div id="srcMenu" class="src-menu" role="menu" hidden></div>
+      </div>
       <div class="live-ctrls">
+        <button id="favBtn" class="icon-btn glass" aria-pressed="false" aria-label="Add channel to favourites" title="Favourite">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8l2.5 5.1 5.6.8-4 3.9.9 5.6-5-2.7-5 2.7.9-5.6-4-3.9 5.6-.8z"/></svg>
+        </button>
         <button id="chUp" class="icon-btn glass" aria-label="Previous channel"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
         <button id="chDown" class="icon-btn glass" aria-label="Next channel"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
         <button id="guideBtn" class="pill glass">Guide</button>
@@ -101,6 +115,7 @@
     <aside id="miniGuide" class="mini-guide" aria-label="Channel guide"></aside>
     <div id="spinner" class="spinner" hidden></div>
     <div id="playerError" class="player-error" hidden></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   </section>
 
   <!-- who's watching -->

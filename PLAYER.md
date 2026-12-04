@@ -17,12 +17,19 @@ cd ~/cloud-tv && git pull
 
 - **Who's watching?** 2 adult + 2 kids profiles (tap *Edit names*). Kids profiles only
   ever see kids channels, films and shows. Each profile has its own history.
-- **Live** — Sky-style guide: genres, channel numbers, logos, *now on* with progress,
-  and what's next. In the player: channel up/down (or arrow keys) and a pull-out guide.
+- **Live** — in Sky order with real Sky numbers (BBC One 101, ITV1 103 …). Every
+  provider copy of a channel (HD/FHD/SD/backup/regional) is merged into one entry;
+  the extras become **sources** in the player. If a version is dead, the next one
+  is tried automatically. Regional BBC/ITV default to East/Anglia, then London.
+  Shopping, religion, gambling, PPV placeholders, 24/7 loops, radio and overseas
+  channels are hidden. Star a channel in the player to add it to **Favourites**.
 - **Movies / Shows** — a featured hero, then rails: Continue watching, Recommended
   for you, Because you watched…, New, Family, and genres (incl. Classics).
-- Tap anything for details (plot, year, runtime, cast). Series remember your episode
-  and roll on to the next one automatically. Watched titles get a tick.
+- Tap anything for details (plot, year, runtime, cast) and **+** to add it to **My list**.
+  Series remember your episode and roll on to the next one. Watched titles get a tick.
+- **Films in .mkv / Dolby audio** (which iPads can't play) are repackaged on the box as
+  you press play: video untouched, audio converted to AAC. Seconds to start.
+- Your plan allows **one stream at a time**, so the box only ever holds one.
 - **Tesla mode** — the car button in the top bar: bigger type and touch targets.
 - Images are resized and cached on the box (fast, and fetched through the VPN).
 
@@ -43,6 +50,8 @@ Create `/etc/cloud-tv/prefs.json` on the box and `docker compose up -d player`:
 
 ```json
 {
+  "regions": ["east", "anglia", "london"],
+  "uk_only": true,
   "english_only": true,
   "hide_name":  ["wwe", "racing"],
   "hide_cat":   ["sports ppv"],
@@ -50,6 +59,8 @@ Create `/etc/cloud-tv/prefs.json` on the box and `docker compose up -d player`:
 }
 ```
 
+- `regions` sets which regional BBC/ITV version plays first.
+- `uk_only` hides overseas English-language channels (US, Canada, Australia …).
 - `english_only` drops non-English channels/movies/shows.
 - Movies & Shows get **⭐ New** and **👨‍👩‍👧 Family** views pinned to the front.
 - Adult / placeholder / divider junk is always removed.
@@ -64,4 +75,11 @@ Manual trigger if you ever want it:
 ./scripts/11-recapture.sh          # fully automatic
 ./scripts/11-recapture.sh assist   # you tap play once in the mirror
 tail -f ~/cloud-tv/watchdog.log    # watch it work
+```
+
+## If something won't play
+
+```bash
+docker exec -i player python - < scripts/diag.py   # limits, provider IP, test plays
+docker logs player --tail 50                       # why a channel/film was refused
 ```
