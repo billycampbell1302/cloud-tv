@@ -12,4 +12,5 @@ running="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -xE 'redroid|ws-sc
 [ -z "$running" ] && exit 0
 docker stop redroid ws-scrcpy >/dev/null 2>&1 || true
 echo "[$(date '+%F %T')] stopped idle Android probe: $running"
+./scripts/event.sh "Switched off the old Android box (it could hold your plan)"
 exit 0

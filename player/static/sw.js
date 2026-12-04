@@ -1,7 +1,7 @@
 // Service worker: makes the app installable to the home screen.
 // Pages always come from the box (never from cache), so updates appear on the
 // next open. Static files are network-first with a cache fallback.
-const SHELL = "cloudtv-shell-v6";
+const SHELL = "cloudtv-shell-v7";
 const LEGACY = "cloudtv-shell-v1";   // the first version cached pages cache-first
 
 self.addEventListener("install", () => self.skipWaiting());

@@ -112,6 +112,11 @@ tail -f ~/cloud-tv/watchdog.log    # watch it work
 
 ## If something won't play
 
+Open **Status** (on the "Who's watching?" screen, or `/status`): version, how
+long the box has been running, streams in use, VPN location, a speed test, and
+the box's recent events and playback problems. A screenshot of it says most of
+what the commands below would.
+
 ```bash
 docker exec -i player python - < scripts/diag.py   # limits, provider IP, test plays
 docker logs player --tail 50                       # why a channel/film was refused

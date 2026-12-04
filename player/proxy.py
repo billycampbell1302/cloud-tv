@@ -62,7 +62,7 @@ def _auth_gate():
         return
     if session.get("ok"):
         return
-    if p == "/":
+    if p in ("/", "/status"):
         return redirect("/login")
     # Signed-out API call: most likely an old cached copy of the app. Tell the
     # browser to drop its cached files and service worker so the next launch
@@ -529,6 +529,31 @@ import logging, subprocess, shutil, signal
 log = logging.getLogger("cloudtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+# Shown on the Status page so problems can be read without a terminal.
+BUILD = "2026-12-04c"
+STARTED = time.time()
+from collections import deque
+_problems = deque(maxlen=40)
+
+class _ProblemLog(logging.Handler):
+    def emit(self, rec):
+        msg = rec.getMessage()
+        if rec.levelno < logging.WARNING and "cut short" not in msg:
+            return
+        for secret in (PASS, USER):
+            if secret:
+                msg = msg.replace(secret, "***")
+        _problems.append({"t": int(rec.created), "msg": msg[:300]})
+log.addHandler(_ProblemLog())
+
+def _event(text):
+    try:
+        with open(os.path.join(os.environ.get("DATA_DIR", "/data"), "events.log"), "a") as f:
+            f.write(time.strftime("%a %d %b %H:%M ") + text + "\n")
+    except Exception:
+        pass
+_event(f"Cloud TV started (version {BUILD})")
+
 _activity = {"t": 0.0, "fed": 0.0, "refused": 0.0}
 
 def _active():
@@ -667,6 +692,61 @@ def api_account():
     d["refused"] = now - _activity["refused"] < 25
     return jsonify(d)
 
+# ---- Status page: what the box is doing, readable from any device -------------
+@app.route("/status")
+def status_page():
+    return send_from_directory(STATIC_DIR, "status.html")
+
+def _box_busy():
+    running = any(j["proc"].poll() is None for j in _jobs.values())
+    return running or time.time() - _activity["t"] < 90
+
+@app.route("/api/status")
+def api_status():
+    out = {"build": BUILD, "up": int(time.time() - STARTED), "now": int(time.time()),
+           "busy": _box_busy(), "problems": list(_problems)[-15:][::-1]}
+    try:
+        r = S.get(f"{PORTAL}/player_api.php", params={"username": USER, "password": PASS}, timeout=12)
+        ui = (r.json() or {}).get("user_info", {})
+        out["plan"] = {"max": ui.get("max_connections"), "active": ui.get("active_cons"),
+                       "status": ui.get("status"), "exp": ui.get("exp_date")}
+    except Exception as e:
+        out["plan"] = {"error": "Your TV service didn't answer"}
+    try:   # gluetun's control server shares this network namespace
+        j = requests.get("http://127.0.0.1:8000/v1/publicip/ip", timeout=4).json()
+        out["vpn"] = {"ip": j.get("public_ip", ""), "where": ", ".join(x for x in (j.get("city"), j.get("country")) if x)}
+    except Exception:
+        out["vpn"] = {}
+    try:
+        lines = open(os.path.join(os.environ.get("DATA_DIR", "/data"), "events.log")).read().splitlines()
+        out["events"] = lines[-15:][::-1]
+    except Exception:
+        out["events"] = []
+    return jsonify(out)
+
+@app.route("/api/speedtest", methods=["POST"])
+def api_speedtest():
+    """Download part of a film through the VPN for a few seconds. Skipped while
+    anyone is watching: the plan only allows one stream."""
+    if _box_busy():
+        return jsonify({"busy": True})
+    try:
+        vid = next(x["id"] for x in _all_vod() if x.get("id"))
+        url, _ = _vod_url("movie", str(vid))
+        got, t0 = 0, time.time()
+        with S.get(url, stream=True, timeout=15, headers={"Range": "bytes=0-"}) as r:
+            if r.status_code >= 400:
+                _refused(r.status_code)
+                return jsonify({"error": f"Your TV service refused the test ({r.status_code})"})
+            for c in r.iter_content(262144):
+                got += len(c)
+                if time.time() - t0 > 8 or got > 60 * 1024 * 1024:
+                    break
+        secs = max(0.01, time.time() - t0)
+        return jsonify({"mbps": round(got * 8 / secs / 1e6, 1), "mb": round(got / 1e6, 1), "secs": round(secs, 1)})
+    except Exception as e:
+        return jsonify({"error": "The test couldn't reach your TV service"})
+
 # ---- films & episodes ---------------------------------------------------------
 # Browsers (iPad especially) can't play .mkv/.avi, and Chrome/Tesla can't play
 # AC-3/DTS audio. Those are repackaged on the box: video copied untouched (no
@@ -792,12 +872,16 @@ def _remux(kind, vid, start, url, m):
                "-reconnect_on_network_error", "1", "-reconnect_on_http_error", "403,429,5xx",
                "-reconnect_delay_max", "20", "-rw_timeout", "30000000"]
         if start > 0 and kind != "ts":           # catch-up URLs already start at the programme
-            cmd += ["-ss", str(int(start))]
+            # start sound and picture from the same keyframe (no silent start)
+            cmd += ["-ss", str(int(start)), "-noaccurate_seek"]
         amap = f"0:{m['aidx']}" if isinstance(m.get("aidx"), int) else "0:a:0?"
         cmd += ["-i", url, "-map", "0:v:0", "-map", amap, "-c:v", "copy"]
         if hevc:
             cmd += ["-tag:v", "hvc1"]
-        cmd += (["-c:a", "copy"] if m.get("a") == "aac" else ["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
+        # Always rebuild the sound as one continuous track. Many files have tiny
+        # gaps in their soundtrack; copied as-is, each gap pulls the sound a
+        # little further ahead of the picture. aresample fills/trims to match.
+        cmd += ["-c:a", "aac", "-ac", "2", "-b:a", "192k", "-af", "aresample=async=1"]
         cmd += ["-sn", "-dn", "-f", "hls", "-hls_time", "6", "-hls_list_size", "0",
                 "-hls_playlist_type", "event", "-hls_segment_type", "fmp4",
                 "-hls_fmp4_init_filename", "init.mp4",
@@ -894,6 +978,8 @@ def api_vodplay():
             _touch(os.path.join(REMUX_DIR, full))
             return jsonify({"mode": "hls", "url": f"/vod/{full}/index.m3u8", "offset": 0,
                             "seek": start, "duration": m.get("dur", 0), "hint": hint})
+    if start > 0:   # the copy starts at the keyframe before this, so aim a little early
+        start = max(0, start - 3)
     key, d = _remux(kind, vid, start, url, m)
     if not _wait_ready(key, d):
         try:

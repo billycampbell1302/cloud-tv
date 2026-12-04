@@ -501,3 +501,7 @@ body.tesla .ep{padding:20px 14px;font-size:19px}
   *,*::before,*::after{animation-duration:.01ms !important;animation-iteration-count:1 !important;
     transition-duration:.01ms !important;scroll-behavior:auto !important}
 }
+
+.picker-links{display:flex;gap:14px;justify-content:center;align-items:center;margin-top:44px}
+.picker-links .text-btn{margin-top:0}
+.picker-links a.text-btn{text-decoration:none}

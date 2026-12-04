@@ -30,7 +30,8 @@ case "$health" in
   healthy|starting) rm -f "$STATE"; exit 0 ;;
   missing)
     DC="docker compose"; $DC version >/dev/null 2>&1 || DC="docker-compose"
-    $DC up -d gluetun player >/dev/null 2>&1; exit 0 ;;
+    $DC up -d gluetun player >/dev/null 2>&1
+    ./scripts/event.sh "VPN container was missing; started it"; exit 0 ;;
 esac
 [ "$health" = "unhealthy" ] || { rm -f "$STATE"; exit 0; }
 
@@ -46,7 +47,9 @@ if [ -n "$ips" ] && ! grep -qx "$cur" <<< "$ips"; then
   sed -i "s/^WIREGUARD_ENDPOINT_IP=.*/WIREGUARD_ENDPOINT_IP=$new/" "$ENV"
   chown "$owner" "$ENV"; chmod 600 "$ENV"
   log "Surfshark $host no longer lists $cur; moving to $new"
+  ./scripts/event.sh "VPN: Surfshark moved its London server; switched address"
 fi
 log "VPN unhealthy for $n checks; restarting the tunnel"
+./scripts/event.sh "VPN wasn't working for 20 minutes; restarted it"
 recreate
 rm -f "$STATE"

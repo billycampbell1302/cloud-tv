@@ -20,8 +20,11 @@ for i in 1 2 3; do
 done
 
 log "portal check failing (last code=$code) -> running self-heal"
+./scripts/event.sh "TV service not answering; running automatic repair"
 if ./scripts/11-recapture.sh auto >> "$LOGF" 2>&1; then
   log "self-heal succeeded"
+  ./scripts/event.sh "Automatic repair worked"
 else
   log "self-heal did NOT fix it (may need: ./scripts/11-recapture.sh assist)"
+  ./scripts/event.sh "Automatic repair couldn't fix the TV service"
 fi
