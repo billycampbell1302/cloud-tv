@@ -28,11 +28,14 @@ import os
 import re
 import json
 import time
+import secrets
 import threading
+from datetime import timedelta
 from urllib.parse import quote, urlsplit
 
 import requests
-from flask import Flask, Response, request, jsonify, send_from_directory, abort
+from flask import (Flask, Response, request, jsonify, send_from_directory,
+                   abort, session, redirect)
 
 PORTAL = os.environ.get("IPTV_PORTAL", "").rstrip("/")
 USER = os.environ.get("IPTV_USER", "")
@@ -41,6 +44,38 @@ UA = os.environ.get("IPTV_UA", "VLC/3.0.20 LibVLC/3.0.20")
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 app = Flask(__name__, static_folder=None)
+
+# ---- log-in-once auth (cookie session lasts a year) ------------------------
+UI_PASS = os.environ.get("UI_PASS", "")
+app.secret_key = os.environ.get("UI_SECRET") or "dev-insecure-" + secrets.token_hex(8)
+app.permanent_session_lifetime = timedelta(days=365)
+_OPEN = {"/login", "/healthz", "/livecheck", "/style.css", "/manifest.json"}
+
+@app.before_request
+def _auth_gate():
+    if not UI_PASS:
+        return  # auth disabled (e.g. behind Caddy basic auth)
+    p = request.path
+    if p in _OPEN or p.startswith("/icon"):
+        return
+    if session.get("ok"):
+        return
+    if p == "/":
+        return redirect("/login")
+    return ("auth required", 401)
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST" and request.form.get("password", "") == UI_PASS:
+        session.permanent = True
+        session["ok"] = True
+        return redirect("/")
+    return send_from_directory(STATIC_DIR, "login.html")
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/login")
 
 S = requests.Session()
 S.headers.update({"User-Agent": UA})
@@ -218,7 +253,7 @@ def api_live():
         with _cache_lock:
             _cache.pop("live", None)
     try:
-        return jsonify(_cached("live", TTL["live"], _build_live))
+        return jsonify(_gate(_cached("live", TTL["live"], _build_live)))
     except Exception as e:
         return jsonify({"error": str(e)}), 502
 
@@ -236,24 +271,63 @@ def api_vod_cats():
     except Exception as e:
         return jsonify({"error": str(e)}), 502
 
-def _vod_item(s):
+def _vod_item(s, cat=""):
     sid = s.get("stream_id")
     ext = s.get("container_extension") or "mp4"
     VOD_EXT[str(sid)] = ext
     return {"id": sid, "name": (s.get("name") or "").strip(),
             "logo": s.get("stream_icon") or s.get("cover") or "",
             "ext": ext, "rating": s.get("rating") or "",
-            "added": s.get("added") or "", "cat": ""}
+            "added": s.get("added") or "", "cat": cat}
 
 def _all_vod():
     def b():
+        catmap = _cats("get_vod_categories")
         out = []
         for s in _api("get_vod_streams"):
+            cat = catmap.get(str(s.get("category_id")), "")
             name = (s.get("name") or "").strip()
-            if _keep(name, ""):
-                out.append(_vod_item(s))
+            if _keep(name, cat):
+                out.append(_vod_item(s, cat))
         return out
     return _cached("vod:__all__", TTL["vod"], b)
+
+# Genre rails (Netflix-style). (label, regex matched against category name)
+GENRES = [
+    ("Action & Adventure", r"action|adventure"),
+    ("Comedy",             r"comedy"),
+    ("Drama",              r"drama"),
+    ("Thriller & Crime",   r"thriller|crime|myster"),
+    ("Sci-Fi & Fantasy",   r"sci-?fi|science\s*fiction|fantasy"),
+    ("Horror",             r"horror"),
+    ("Documentary",        r"document|docu"),
+    ("Animation",          r"animat"),
+    ("Classics",           r"classic|retro|golden|80s|90s|vintage|old\s*school"),
+]
+
+def _rails_from(items, extra_family=True):
+    rails = []
+    rails.append({"title": "⭐ New", "items": _recent_sort(items)[:24]})
+    if extra_family:
+        fam = [x for x in items if is_kids(x["name"], x.get("cat", ""))]
+        if fam:
+            rails.append({"title": "👨‍👩‍👧 Family", "items": _recent_sort(fam)[:24]})
+    for label, pat in GENRES:
+        rx = re.compile(pat, re.I)
+        g = [x for x in items if rx.search(x.get("cat", ""))]
+        if len(g) >= 6:
+            rails.append({"title": label, "items": _recent_sort(g)[:24]})
+    return [r for r in rails if r["items"]]
+
+@app.route("/api/vod_rails")
+def api_vod_rails():
+    try:
+        if _kids_only():
+            return jsonify(_cached("vod_rails_kids", TTL["vod"],
+                                   lambda: _rails_from(_gate(_all_vod()), extra_family=False)))
+        return jsonify(_cached("vod_rails", TTL["vod"], lambda: _rails_from(_all_vod())))
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
 
 def _recent_sort(items):
     def key(x):
@@ -267,11 +341,14 @@ def _recent_sort(items):
 @app.route("/api/vod")
 def api_vod():
     cat = request.args.get("cat", "")
+    q = request.args.get("q", "").strip().lower()
     try:
+        if q:
+            return jsonify(_gate([x for x in _all_vod() if q in x["name"].lower()])[:120])
         if cat == "__new__":
-            return jsonify(_recent_sort(_all_vod())[:150])
+            return jsonify(_gate(_recent_sort(_all_vod()))[:150])
         if cat == "__family__":
-            fam = [x for x in _all_vod() if is_kids(x["name"])]
+            fam = [x for x in _all_vod() if is_kids(x["name"], x.get("cat", ""))]
             return jsonify(_recent_sort(fam)[:300])
         def b():
             kw = {"category_id": cat} if cat else {}
@@ -279,7 +356,7 @@ def api_vod():
                    if _keep((s.get("name") or "").strip(), "")]
             out.sort(key=lambda x: x["name"].lower())
             return out
-        return jsonify(_cached(f"vod:{cat}", TTL["vod"], b))
+        return jsonify(_gate(_cached(f"vod:{cat}", TTL["vod"], b)))
     except Exception as e:
         return jsonify({"error": str(e)}), 502
 
@@ -296,26 +373,45 @@ def api_series_cats():
     except Exception as e:
         return jsonify({"error": str(e)}), 502
 
-def _series_item(s):
+def _series_item(s, cat=""):
     return {"id": s.get("series_id"), "name": (s.get("name") or "").strip(),
             "logo": s.get("cover") or "", "rating": s.get("rating") or "",
             "added": s.get("last_modified") or s.get("added") or "",
-            "plot": (s.get("plot") or "")[:300]}
+            "plot": (s.get("plot") or "")[:300], "cat": cat, "series": True}
 
 def _all_series():
     def b():
-        return [_series_item(s) for s in _api("get_series")
-                if _keep((s.get("name") or "").strip(), "")]
+        catmap = _cats("get_series_categories")
+        out = []
+        for s in _api("get_series"):
+            cat = catmap.get(str(s.get("category_id")), "")
+            name = (s.get("name") or "").strip()
+            if _keep(name, cat):
+                out.append(_series_item(s, cat))
+        return out
     return _cached("series:__all__", TTL["series"], b)
+
+@app.route("/api/series_rails")
+def api_series_rails():
+    try:
+        if _kids_only():
+            return jsonify(_cached("series_rails_kids", TTL["series"],
+                                   lambda: _rails_from(_gate(_all_series()), extra_family=False)))
+        return jsonify(_cached("series_rails", TTL["series"], lambda: _rails_from(_all_series())))
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
 
 @app.route("/api/series")
 def api_series():
     cat = request.args.get("cat", "")
+    q = request.args.get("q", "").strip().lower()
     try:
+        if q:
+            return jsonify(_gate([x for x in _all_series() if q in x["name"].lower()])[:120])
         if cat == "__new__":
-            return jsonify(_recent_sort(_all_series())[:150])
+            return jsonify(_gate(_recent_sort(_all_series()))[:150])
         if cat == "__family__":
-            fam = [x for x in _all_series() if is_kids(x["name"])]
+            fam = [x for x in _all_series() if is_kids(x["name"], x.get("cat", ""))]
             return jsonify(_recent_sort(fam)[:300])
         def b():
             kw = {"category_id": cat} if cat else {}
@@ -323,7 +419,7 @@ def api_series():
                    if _keep((s.get("name") or "").strip(), "")]
             out.sort(key=lambda x: x["name"].lower())
             return out
-        return jsonify(_cached(f"series:{cat}", TTL["series"], b))
+        return jsonify(_gate(_cached(f"series:{cat}", TTL["series"], b)))
     except Exception as e:
         return jsonify({"error": str(e)}), 502
 
@@ -455,6 +551,223 @@ def episode(eid):
     url = f"{PORTAL}/series/{quote(USER, safe='')}/{quote(PASS, safe='')}/{eid}.{ext}"
     return _range_proxy(url)
 
+# ---- profiles (Netflix-style: 2 adults + 2 kids) ---------------------------
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+_io_lock = threading.Lock()
+PROFILES_PATH = os.path.join(DATA_DIR, "profiles.json")
+DEFAULT_PROFILES = [
+    {"id": "a1", "name": "Adult 1", "kind": "adult", "color": "#4f8cff"},
+    {"id": "a2", "name": "Adult 2", "kind": "adult", "color": "#2bd4a7"},
+    {"id": "k1", "name": "Kid 1",   "kind": "kids",  "color": "#ffb039"},
+    {"id": "k2", "name": "Kid 2",   "kind": "kids",  "color": "#ff6b9d"},
+]
+
+def _profiles():
+    try:
+        with open(PROFILES_PATH) as f:
+            p = json.load(f)
+            if isinstance(p, list) and p:
+                return p
+    except Exception:
+        pass
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(PROFILES_PATH, "w") as f:
+            json.dump(DEFAULT_PROFILES, f)
+    except Exception:
+        pass
+    return DEFAULT_PROFILES
+
+def _prof():
+    pid = request.args.get("p") or request.cookies.get("profile") or ""
+    profs = _profiles()
+    for p in profs:
+        if p["id"] == pid:
+            return p
+    return profs[0]
+
+def _pid():
+    return _prof()["id"]
+
+def _kids_only():
+    return _prof().get("kind") == "kids"
+
+def _gate(items):
+    """Restrict to kids content when a kids profile is active."""
+    if _kids_only():
+        return [x for x in items if is_kids(x.get("name", ""), x.get("cat", ""))]
+    return items
+
+@app.route("/api/profiles", methods=["GET", "POST"])
+def api_profiles():
+    if request.method == "POST":
+        d = request.get_json(force=True, silent=True) or {}
+        profs = _profiles()
+        for p in profs:
+            if p["id"] == d.get("id"):
+                if d.get("name"):
+                    p["name"] = str(d["name"])[:24]
+                if d.get("color"):
+                    p["color"] = str(d["color"])[:9]
+        with _io_lock:
+            try:
+                with open(PROFILES_PATH, "w") as f:
+                    json.dump(profs, f)
+            except Exception:
+                pass
+        return jsonify(profs)
+    return jsonify(_profiles())
+
+# ---- adaptive recommendations (watch history, per profile) ------------------
+def _hist_path(pid):
+    return os.path.join(DATA_DIR, f"history_{pid}.json")
+
+def _load_hist(pid):
+    try:
+        with open(_hist_path(pid)) as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+def _log_watch(pid, item):
+    with _io_lock:
+        h = _load_hist(pid)
+        h.append({"t": int(time.time()),
+                  "type": item.get("type"), "id": item.get("id"),
+                  "name": item.get("name", ""), "cat": item.get("cat", "")})
+        h = h[-500:]
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = _hist_path(pid) + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(h, f)
+            os.replace(tmp, _hist_path(pid))
+        except Exception:
+            pass
+
+@app.route("/api/watch", methods=["POST"])
+def api_watch():
+    try:
+        _log_watch(_pid(), request.get_json(force=True, silent=True) or {})
+    except Exception:
+        pass
+    return ("", 204)
+
+# ---- resume / progress (per profile) ----------------------------------------
+def _prog_path(pid):
+    return os.path.join(DATA_DIR, f"progress_{pid}.json")
+
+def _load_prog(pid):
+    try:
+        with open(_prog_path(pid)) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def _save_prog(pid, p):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = _prog_path(pid) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(p, f)
+        os.replace(tmp, _prog_path(pid))
+    except Exception:
+        pass
+
+@app.route("/api/progress", methods=["POST"])
+def api_progress_save():
+    d = request.get_json(force=True, silent=True) or {}
+    kind, cid = d.get("kind"), d.get("id")
+    if not kind or cid is None:
+        return ("", 204)
+    pid = _pid()
+    key = f"{kind}:{cid}"
+    with _io_lock:
+        p = _load_prog(pid)
+        rec = p.get(key, {})
+        rec.update({
+            "kind": kind, "id": cid, "name": d.get("name", rec.get("name", "")),
+            "cat": d.get("cat", rec.get("cat", "")), "logo": d.get("logo", rec.get("logo", "")),
+            "pos": float(d.get("pos", 0) or 0), "dur": float(d.get("dur", 0) or 0),
+            "t": int(time.time()),
+        })
+        if kind == "series":
+            for k in ("ep_id", "ep_name", "ep_num", "season"):
+                if d.get(k) is not None:
+                    rec[k] = d[k]
+        rec["done"] = bool(rec["dur"] and rec["pos"] / rec["dur"] > 0.93)
+        p[key] = rec
+        _save_prog(pid, p)
+    return ("", 204)
+
+@app.route("/api/progress_all")
+def api_progress_all():
+    return jsonify(_load_prog(_pid()))
+
+def _reco(kind, pid):
+    """kind: 'movies' | 'shows'. Rails learned from this profile's history."""
+    from collections import Counter
+    want = "movie" if kind == "movies" else "series"
+    hist = [h for h in _load_hist(pid) if h.get("type") == want]
+    prog = _load_prog(pid)
+    allitems = _gate(_all_vod() if kind == "movies" else _all_series())
+    byid = {str(x["id"]): x for x in allitems}
+
+    # Continue Watching: unfinished progress entries, newest first, with resume
+    cont = []
+    for key, r in sorted(prog.items(), key=lambda kv: kv[1].get("t", 0), reverse=True):
+        if r.get("kind") != want or r.get("done"):
+            continue
+        base = byid.get(str(r.get("id")))
+        if not base and want == "movie":
+            continue
+        item = dict(base) if base else {"id": r.get("id"), "name": r.get("name", ""),
+                                        "logo": r.get("logo", ""), "cat": r.get("cat", ""),
+                                        "series": want == "series"}
+        if want == "series":
+            item["resume"] = {"kind": "episode", "playId": r.get("ep_id"),
+                              "label": r.get("name", "") + " — " + (r.get("ep_name") or ""),
+                              "pos": r.get("pos", 0)}
+        else:
+            item["resume"] = {"kind": "movie", "playId": r.get("id"),
+                              "label": r.get("name", ""), "pos": r.get("pos", 0)}
+        cont.append(item)
+        if len(cont) >= 20:
+            break
+
+    watched = {str(h["id"]) for h in hist}
+    rails = []
+    if cont:
+        rails.append({"title": "▶ Continue Watching", "items": cont})
+    if not hist:
+        return rails
+
+    now = time.time()
+    aff = Counter()
+    for h in hist:
+        if h.get("cat"):
+            aff[h["cat"]] += 1.0 / (1 + (now - h.get("t", now)) / 86400 / 14)
+    top = [c for c, _ in aff.most_common(4)]
+    foryou = _recent_sort([x for x in allitems
+                           if x.get("cat") in top and str(x["id"]) not in watched])[:24]
+    if foryou:
+        rails.append({"title": "✨ Recommended for you", "items": foryou})
+    last = hist[-1]
+    if last.get("cat"):
+        pool = _recent_sort([x for x in allitems
+                             if x.get("cat") == last["cat"] and str(x["id"]) != str(last["id"])])[:24]
+        if pool:
+            rails.append({"title": f"Because you watched {last['name']}", "items": pool})
+    return rails
+
+@app.route("/api/reco")
+def api_reco():
+    kind = request.args.get("type", "movies")
+    try:
+        return jsonify(_reco(kind if kind in ("movies", "shows") else "movies", _pid()))
+    except Exception:
+        return jsonify([])
+
 # ---- static + health --------------------------------------------------------
 @app.route("/")
 def index():
@@ -477,6 +790,23 @@ def livecheck():
         return ({"ok": n > 0, "count": n, "portal": _host(PORTAL)}, 200 if n > 0 else 503)
     except Exception as e:
         return ({"ok": False, "error": str(e)}, 503)
+
+# ---- warm the heavy caches on boot so first open is instant -----------------
+def _warm():
+    time.sleep(2)
+    for fn in (_build_live, _all_vod, _all_series):
+        try:
+            if fn is _build_live:
+                _cached("live", TTL["live"], _build_live)
+            elif fn is _all_vod:
+                _cached("vod_rails", TTL["vod"], lambda: _rails_from(_all_vod()))
+            else:
+                _cached("series_rails", TTL["series"], lambda: _rails_from(_all_series()))
+        except Exception:
+            pass
+
+if PORTAL and USER and PASS:
+    threading.Thread(target=_warm, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8100)

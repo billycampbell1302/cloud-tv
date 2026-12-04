@@ -22,6 +22,12 @@ services:
     network_mode: "service:gluetun"  # every outbound request exits via the VPN
     env_file:
       - /etc/cloud-tv/iptv.env       # portal + login (NOT in git)
+      - path: /etc/cloud-tv/ui.env   # login password + secret (optional until 13-login.sh)
+        required: false
+    environment:
+      - DATA_DIR=/data
+    volumes:
+      - ./player-data:/data          # watch history, resume, profiles (NOT in git)
     depends_on:
       - gluetun
 

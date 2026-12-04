@@ -1,49 +1,98 @@
 "use strict";
 
 const $ = (s) => document.querySelector(s);
+const app = $("#app");
 const video = $("#video");
-const contentEl = $("#content");
-const catsEl = $("#cats");
-const statusEl = $("#listStatus");
-const overlay = $("#overlay");
-const spinner = $("#spinner");
+const browseBody = $("#browseBody");
+const chipsEl = $("#chips");
+const statusEl = $("#status");
 const nowName = $("#nowName");
-const drawer = $("#drawer");
-const scrim = $("#scrim");
+const spinner = $("#spinner");
 const searchEl = $("#search");
 
 let tab = "live";
 let hls = null;
-let state = {
-  live: { items: [], cats: [], activeCat: "All", loaded: false },
-  movies: { items: [], cats: [], activeCat: "", loaded: false },
-  shows: { items: [], cats: [], activeCat: "", loaded: false },
-};
+let data = { live: null, movies: null, shows: null };
+let activeChip = { live: "All" };
+let profiles = [];
+let profile = null;
+let progMap = {};          // "movie:ID" / "series:ID" -> progress record
+let playing = null;        // current media descriptor
+let resumePos = 0;
+let saveTimer = null;
 
-// ---- storage helpers --------------------------------------------------------
 const remember = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 const recall = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const esc = (s) => (s || "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
 
-// ---- drawer -----------------------------------------------------------------
-const openDrawer = () => { drawer.classList.add("open"); scrim.classList.add("show"); };
-const closeDrawer = () => { drawer.classList.remove("open"); scrim.classList.remove("show"); };
-$("#menuBtn").addEventListener("click", openDrawer);
-scrim.addEventListener("click", closeDrawer);
-
-function esc(s) {
-  return (s || "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+function api(path) {
+  const sep = path.includes("?") ? "&" : "?";
+  return path + sep + "p=" + encodeURIComponent(profile ? profile.id : "");
 }
-async function getJSON(url) {
-  const r = await fetch(url);
-  const d = await r.json();
-  if (d && d.error) throw new Error(d.error);
-  return d;
-}
+async function getJSON(u) { const r = await fetch(u); const d = await r.json(); if (d && d.error) throw new Error(d.error); return d; }
 
-// ---- tabs -------------------------------------------------------------------
-document.querySelectorAll(".tab").forEach((b) => {
-  b.addEventListener("click", () => switchTab(b.dataset.tab));
-});
+// ===== profiles ==============================================================
+async function initProfiles() {
+  try { profiles = await getJSON("/api/profiles"); } catch (e) { profiles = []; }
+  const savedId = recall("profileId");
+  const saved = profiles.find((p) => p.id === savedId);
+  if (saved) { setProfile(saved); } else { showPicker(); }
+}
+function setProfile(p) {
+  profile = p;
+  remember("profileId", p.id);
+  document.cookie = "profile=" + encodeURIComponent(p.id) + ";path=/;max-age=31536000";
+  const av = $("#profileBtn");
+  av.textContent = (p.name || "?").slice(0, 1).toUpperCase();
+  av.style.background = p.color || "#4f8cff";
+  $("#profilePicker").classList.remove("open");
+  data = { live: null, movies: null, shows: null };
+  loadTab();
+}
+let editMode = false;
+function showPicker() {
+  const grid = $("#profileGrid");
+  grid.innerHTML = "";
+  for (const p of profiles) {
+    const b = document.createElement("button");
+    b.className = "profile" + (p.kind === "kids" ? " kids" : "") + (editMode ? " editing" : "");
+    b.innerHTML = `<span class="pav" style="background:${esc(p.color)}">${editMode ? "✎" : esc((p.name || "?").slice(0, 1).toUpperCase())}</span>
+                   <span class="pnm">${esc(p.name)}</span>${p.kind === "kids" ? '<span class="kbadge">KIDS</span>' : ""}`;
+    b.addEventListener("click", () => editMode ? renameProfile(p) : setProfile(p));
+    grid.appendChild(b);
+  }
+  $("#editProfiles").textContent = editMode ? "✓ Done" : "✎ Edit names";
+  $("#profilePicker").classList.add("open");
+}
+async function renameProfile(p) {
+  const name = window.prompt("Name for this profile:", p.name);
+  if (!name || !name.trim()) return;
+  try {
+    profiles = await (await fetch("/api/profiles", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: p.id, name: name.trim() }) })).json();
+  } catch (e) {}
+  showPicker();
+}
+$("#editProfiles").addEventListener("click", () => { editMode = !editMode; showPicker(); });
+$("#profileBtn").addEventListener("click", () => { editMode = false; showPicker(); });
+
+// ===== Tesla mode ============================================================
+function applyTesla(on) {
+  document.body.classList.toggle("tesla", on);
+  $("#teslaBtn").classList.toggle("on", on);
+  remember("tesla", on ? "1" : "0");
+}
+$("#teslaBtn").addEventListener("click", () => applyTesla(!document.body.classList.contains("tesla")));
+applyTesla(recall("tesla") === "1");
+
+// ===== views =================================================================
+function showPlayer() { app.classList.add("playing-view"); }
+function showBrowse() { app.classList.remove("playing-view"); teardown(); }
+$("#backBtn").addEventListener("click", showBrowse);
+
+// ===== tabs ==================================================================
+document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 function switchTab(t) {
   tab = t;
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === t));
@@ -53,123 +102,175 @@ function switchTab(t) {
 }
 
 async function loadTab() {
-  const st = state[tab];
-  if (st.loaded) { renderCats(); renderContent(); return; }
-  statusEl.style.display = "block";
-  statusEl.textContent = "Loading…";
-  try {
-    if (tab === "live") {
-      st.items = await getJSON("/api/live");
-      st.cats = ["All", ...uniqueCats(st.items)];
-      st.activeCat = "All";
-    } else if (tab === "movies") {
-      st.cats = await getJSON("/api/vod_cats");
-      st.activeCat = st.cats[0] ? st.cats[0].id : "";
-      st.items = st.activeCat ? await getJSON("/api/vod?cat=" + st.activeCat) : [];
-    } else {
-      st.cats = await getJSON("/api/series_cats");
-      st.activeCat = st.cats[0] ? st.cats[0].id : "";
-      st.items = st.activeCat ? await getJSON("/api/series?cat=" + st.activeCat) : [];
-    }
-    st.loaded = true;
-    statusEl.style.display = "none";
-    renderCats();
-    renderContent();
-  } catch (e) {
-    statusEl.textContent = "Couldn't load: " + e.message;
-  }
-}
-
-function uniqueCats(items) {
-  const seen = new Set();
-  for (const it of items) seen.add(it.cat);
-  return [...seen].sort();
-}
-
-// ---- categories -------------------------------------------------------------
-function renderCats() {
-  const st = state[tab];
-  catsEl.innerHTML = "";
-  const list = tab === "live"
-    ? st.cats.map((c) => ({ id: c, name: c }))
-    : st.cats;
-  for (const c of list) {
-    const b = document.createElement("button");
-    const id = tab === "live" ? c.name : c.id;
-    b.className = "cat" + (id === st.activeCat ? " active" : "");
-    b.textContent = c.name;
-    b.addEventListener("click", () => selectCat(id));
-    catsEl.appendChild(b);
-  }
-}
-
-async function selectCat(id) {
-  const st = state[tab];
-  st.activeCat = id;
-  renderCats();
-  if (tab === "live") { renderContent(); return; }
+  if (!profile) return;
   statusEl.style.display = "block"; statusEl.textContent = "Loading…";
+  browseBody.querySelectorAll(".rail,.sky-group,.grid").forEach((e) => e.remove());
   try {
-    st.items = await getJSON((tab === "movies" ? "/api/vod?cat=" : "/api/series?cat=") + id);
+    try { progMap = await getJSON(api("/api/progress_all")); } catch (e) { progMap = {}; }
+    if (tab === "live") {
+      if (!data.live) data.live = await getJSON(api("/api/live"));
+      renderLiveChips(); renderLive();
+    } else {
+      if (!data[tab]) {
+        const base = await getJSON(api(tab === "movies" ? "/api/vod_rails" : "/api/series_rails"));
+        let reco = [];
+        try { reco = await getJSON(api("/api/reco?type=" + tab)); } catch (e) {}
+        data[tab] = [...reco, ...base];
+      }
+      renderRails(data[tab]);
+    }
     statusEl.style.display = "none";
-    renderContent();
   } catch (e) { statusEl.textContent = "Couldn't load: " + e.message; }
 }
 
-// ---- content ----------------------------------------------------------------
-function renderContent() {
-  const st = state[tab];
-  const q = (searchEl.value || "").trim().toLowerCase();
-  contentEl.className = "content " + (tab === "live" ? "aslist" : "asgrid");
-  contentEl.innerHTML = "";
-  const frag = document.createDocumentFragment();
-  let shown = 0;
-  for (const it of st.items) {
-    if (tab === "live" && st.activeCat !== "All" && it.cat !== st.activeCat) continue;
-    if (q && !it.name.toLowerCase().includes(q)) continue;
-    frag.appendChild(tab === "live" ? liveRow(it) : posterCard(it));
-    if (++shown > 1200) break;
-  }
-  contentEl.appendChild(frag);
-  if (!shown) { statusEl.style.display = "block"; statusEl.textContent = "Nothing here."; }
-  else statusEl.style.display = "none";
+// ===== LIVE (Sky-style) ======================================================
+const LIVE_ORDER = ["Entertainment", "Movies", "Sports", "Kids", "News", "Documentaries", "Music", "Other"];
+function liveGenre(cat) {
+  const c = (cat || "").toLowerCase();
+  if (/kids|child|cartoon|disney|junior|\bfamily\b|nick|cbeebies|cbbc|boomerang/.test(c)) return "Kids";
+  if (/sport|espn|sky sp|bt sport|tnt sport|football|racing|ufc|wwe|boxing|\bf1\b|golf|cricket|rugby|premier/.test(c)) return "Sports";
+  if (/movie|cinema|\bfilm/.test(c)) return "Movies";
+  if (/news|cnbc|bloomberg/.test(c)) return "News";
+  if (/document|docu|history|discovery|nat geo|geographic|science/.test(c)) return "Documentaries";
+  if (/music|mtv|vevo|\bhits\b|radio|kerrang|kiss|magic/.test(c)) return "Music";
+  return "Entertainment";
 }
-
-function liveRow(c) {
+function renderLiveChips() {
+  chipsEl.innerHTML = "";
+  for (const c of ["All", ...LIVE_ORDER]) {
+    const b = document.createElement("button");
+    b.className = "chip" + (c === activeChip.live ? " active" : "");
+    b.textContent = c;
+    b.addEventListener("click", () => { activeChip.live = c; renderLiveChips(); renderLive(); });
+    chipsEl.appendChild(b);
+  }
+}
+function renderLive() {
+  const q = searchEl.value.trim().toLowerCase();
+  browseBody.querySelectorAll(".sky-group,.grid").forEach((e) => e.remove());
+  const groups = {};
+  for (const ch of data.live) {
+    if (q && !ch.name.toLowerCase().includes(q)) continue;
+    const g = liveGenre(ch.cat);
+    if (activeChip.live !== "All" && activeChip.live !== g) continue;
+    (groups[g] = groups[g] || []).push(ch);
+  }
+  const frag = document.createDocumentFragment();
+  let any = false;
+  for (const g of LIVE_ORDER) {
+    const list = groups[g]; if (!list || !list.length) continue;
+    any = true;
+    const sec = document.createElement("div");
+    sec.className = "sky-group";
+    sec.innerHTML = `<h3>${g} <span>${list.length}</span></h3>`;
+    const wrap = document.createElement("div"); wrap.className = "sky-list";
+    for (const ch of list.slice(0, 600)) wrap.appendChild(liveRow(ch));
+    sec.appendChild(wrap); frag.appendChild(sec);
+  }
+  browseBody.appendChild(frag);
+  statusEl.style.display = any ? "none" : "block";
+  if (!any) statusEl.textContent = "Nothing here.";
+}
+function liveRow(ch) {
   const row = document.createElement("button");
-  row.className = "chan";
-  row.dataset.id = c.id;
-  const logo = c.logo
-    ? `<img class="logo" loading="lazy" src="${esc(c.logo)}" onerror="this.style.visibility='hidden'">`
-    : `<span class="logo ph">📺</span>`;
-  row.innerHTML = `${logo}<span class="cname">${esc(c.name)}</span>`;
-  row.addEventListener("click", () => playLive(c));
+  row.className = "sky-row";
+  const num = `<span class="num">${ch.num || "•"}</span>`;
+  const logo = ch.logo ? `<img class="logo" loading="lazy" src="${esc(ch.logo)}" onerror="this.style.visibility='hidden'">` : `<span class="logo ph">📺</span>`;
+  row.innerHTML = `${num}${logo}<span class="cname">${esc(ch.name)}</span><span class="play">▶</span>`;
+  row.addEventListener("click", () => startPlaying({ kind: "live", id: ch.id, name: ch.name, cat: ch.cat }, 0));
   return row;
 }
 
-function posterCard(it) {
+// ===== MOVIES / SHOWS (rails + posters) ======================================
+function renderRails(rails) {
+  browseBody.querySelectorAll(".rail,.grid").forEach((e) => e.remove());
+  const frag = document.createDocumentFragment();
+  for (const r of rails) {
+    const sec = document.createElement("div"); sec.className = "rail";
+    sec.innerHTML = `<h3>${esc(r.title)}</h3>`;
+    const strip = document.createElement("div"); strip.className = "strip";
+    for (const it of r.items) strip.appendChild(poster(it));
+    sec.appendChild(strip); frag.appendChild(sec);
+  }
+  browseBody.appendChild(frag);
+}
+function poster(it) {
   const card = document.createElement("button");
   card.className = "poster";
-  const img = it.logo
-    ? `<img loading="lazy" src="${esc(it.logo)}" onerror="this.parentNode.classList.add('noimg')">`
-    : "";
-  card.innerHTML = `<div class="pimg">${img}<span class="pph">${tab === "movies" ? "🎬" : "📺"}</span></div>
+  const key = (it.series ? "series:" : "movie:") + it.id;
+  const pr = progMap[key];
+  let badge = "", bar = "";
+  if (pr && pr.done) badge = `<span class="seen">✓</span>`;
+  else if (pr && pr.dur && pr.pos) bar = `<span class="pbar"><i style="width:${Math.min(100, pr.pos / pr.dur * 100)}%"></i></span>`;
+  const img = it.logo ? `<img loading="lazy" src="${esc(it.logo)}" onerror="this.parentNode.classList.add('noimg')">` : "";
+  card.innerHTML = `<div class="pimg">${img}<span class="pph">${it.series ? "📺" : "🎬"}</span>${badge}${bar}</div>
                     <div class="pname">${esc(it.name)}</div>`;
-  card.addEventListener("click", () => tab === "movies" ? playMovie(it) : openSeries(it));
+  card.addEventListener("click", () => {
+    if (it.resume) {                       // Continue Watching card
+      if (it.resume.kind === "episode")
+        startPlaying({ kind: "series", id: it.id, name: it.name, cat: it.cat, logo: it.logo,
+                       ep_id: it.resume.playId, ep_name: it.resume.label }, it.resume.pos || 0);
+      else
+        startPlaying({ kind: "movie", id: it.id, name: it.name, cat: it.cat, logo: it.logo }, it.resume.pos || 0);
+    } else if (it.series) {
+      openSeries(it);
+    } else {
+      startPlaying({ kind: "movie", id: it.id, name: it.name, cat: it.cat, logo: it.logo },
+                   pr && !pr.done ? pr.pos : 0);
+    }
+  });
   return card;
 }
+function renderGrid(items) {
+  browseBody.querySelectorAll(".rail,.grid").forEach((e) => e.remove());
+  const grid = document.createElement("div"); grid.className = "grid";
+  for (const it of items) grid.appendChild(poster(it));
+  browseBody.appendChild(grid);
+  statusEl.style.display = items.length ? "none" : "block";
+  if (!items.length) statusEl.textContent = "No matches.";
+}
 
-// ---- playback ---------------------------------------------------------------
+// ===== playback + resume + progress =========================================
+function startPlaying(media, pos) {
+  playing = media;
+  resumePos = pos || 0;
+  const isHls = media.kind === "live";
+  let url, label;
+  if (media.kind === "live") { url = "/play/" + media.id + ".m3u8"; label = media.name; }
+  else if (media.kind === "movie") { url = "/movie/" + media.id; label = media.name; }
+  else { url = "/episode/" + media.ep_id; label = media.name + (media.ep_name ? " — " + media.ep_name : ""); }
+  logWatch({ type: media.kind, id: media.id, name: media.name, cat: media.cat });
+  beginPlay(url, label, isHls);
+}
+function logWatch(meta) {
+  try { fetch(api("/api/watch"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(meta) }); } catch (e) {}
+}
+function saveProgress() {
+  if (!playing || playing.kind === "live" || !video.duration) return;
+  const body = { kind: playing.kind, id: playing.id, name: playing.name, cat: playing.cat,
+                 logo: playing.logo || "", pos: video.currentTime, dur: video.duration };
+  if (playing.kind === "series") {
+    body.ep_id = playing.ep_id; body.ep_name = playing.ep_name;
+    body.ep_num = playing.ep_num; body.season = playing.season;
+  }
+  try { fetch(api("/api/progress"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); } catch (e) {}
+}
 function beginPlay(url, label, isHls) {
   nowName.textContent = label;
   remember("lastLabel", label);
-  overlay.classList.add("hidden");
+  showPlayer();
   spinner.classList.remove("hidden");
-  closeDrawer();
   teardown();
-  if (isHls && window.Hls && Hls.isSupported()) {
-    hls = new Hls({ maxBufferLength: 30, manifestLoadingMaxRetry: 4,
-                    fragLoadingMaxRetry: 6, levelLoadingMaxRetry: 6 });
+  const canNative = video.canPlayType("application/vnd.apple.mpegurl");
+  const onMeta = () => {
+    if (resumePos > 30 && (!video.duration || resumePos < video.duration * 0.95)) {
+      try { video.currentTime = resumePos; } catch (e) {}
+    }
+    video.play().catch(() => {});
+  };
+  if (isHls && canNative) { video.src = url; video.addEventListener("loadedmetadata", onMeta, { once: true }); }
+  else if (isHls && window.Hls && Hls.isSupported()) {
+    hls = new Hls({ maxBufferLength: 30, manifestLoadingMaxRetry: 4, fragLoadingMaxRetry: 6, levelLoadingMaxRetry: 6 });
     hls.loadSource(url); hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
     hls.on(Hls.Events.ERROR, (e, d) => {
@@ -178,79 +279,82 @@ function beginPlay(url, label, isHls) {
       else if (d.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
       else setTimeout(() => beginPlay(url, label, true), 2000);
     });
-  } else {
-    video.src = url;
-    video.addEventListener("loadedmetadata", () => video.play().catch(() => {}), { once: true });
-  }
-}
-function playLive(c) { markPlaying(c.id); beginPlay("/play/" + c.id + ".m3u8", c.name, true); }
-function playMovie(m) { beginPlay("/movie/" + m.id, m.name, false); }
-function playEpisode(ep, seriesName) { beginPlay("/episode/" + ep.id, seriesName + " — " + (ep.title || ""), false); }
-
-function markPlaying(id) {
-  document.querySelectorAll(".chan.playing").forEach((e) => e.classList.remove("playing"));
-  const r = document.querySelector('.chan[data-id="' + id + '"]');
-  if (r) r.classList.add("playing");
+  } else { video.src = url; video.addEventListener("loadedmetadata", onMeta, { once: true }); }
+  clearInterval(saveTimer);
+  saveTimer = setInterval(saveProgress, 10000);
 }
 function teardown() {
+  clearInterval(saveTimer);
+  saveProgress();
   if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
-  video.removeAttribute("src"); try { video.load(); } catch (e) {}
+  video.pause(); video.removeAttribute("src"); try { video.load(); } catch (e) {}
 }
 video.addEventListener("playing", () => spinner.classList.add("hidden"));
 video.addEventListener("waiting", () => spinner.classList.remove("hidden"));
+video.addEventListener("pause", saveProgress);
+video.addEventListener("ended", saveProgress);
 
-// ---- series modal -----------------------------------------------------------
+// ===== series modal ==========================================================
 const modal = $("#seriesModal");
+let currentSeries = null;
 $("#seriesClose").addEventListener("click", () => modal.classList.remove("open"));
 async function openSeries(s) {
+  currentSeries = s;
   $("#seriesTitle").textContent = s.name;
   $("#seasonTabs").innerHTML = "";
-  $("#episodes").innerHTML = "<div class='liststatus'>Loading episodes…</div>";
+  $("#episodes").innerHTML = "<div class='status'>Loading episodes…</div>";
   modal.classList.add("open");
   try {
-    const data = await getJSON("/api/series_info?id=" + s.id);
-    const seasons = data.seasons || [];
-    if (!seasons.length) { $("#episodes").innerHTML = "<div class='liststatus'>No episodes.</div>"; return; }
+    const d = await getJSON(api("/api/series_info?id=" + s.id));
+    const seasons = d.seasons || [];
+    if (!seasons.length) { $("#episodes").innerHTML = "<div class='status'>No episodes.</div>"; return; }
     seasons.forEach((se, i) => {
       const b = document.createElement("button");
-      b.className = "cat" + (i === 0 ? " active" : "");
+      b.className = "chip" + (i === 0 ? " active" : "");
       b.textContent = "Season " + se.season;
       b.addEventListener("click", () => {
-        document.querySelectorAll("#seasonTabs .cat").forEach((x) => x.classList.remove("active"));
-        b.classList.add("active");
-        renderEpisodes(se, s.name);
+        document.querySelectorAll("#seasonTabs .chip").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active"); renderEpisodes(se, s);
       });
       $("#seasonTabs").appendChild(b);
     });
-    renderEpisodes(seasons[0], s.name);
-  } catch (e) {
-    $("#episodes").innerHTML = "<div class='liststatus'>Couldn't load: " + esc(e.message) + "</div>";
-  }
+    renderEpisodes(seasons[0], s);
+  } catch (e) { $("#episodes").innerHTML = "<div class='status'>Couldn't load: " + esc(e.message) + "</div>"; }
 }
-function renderEpisodes(se, name) {
-  const wrap = $("#episodes");
-  wrap.innerHTML = "";
+function renderEpisodes(se, s) {
+  const wrap = $("#episodes"); wrap.innerHTML = "";
   for (const ep of se.episodes) {
     const b = document.createElement("button");
-    b.className = "chan";
+    b.className = "sky-row";
     b.innerHTML = `<span class="logo ph">▶</span><span class="cname">${esc(ep.title || ("Episode " + ep.num))}</span>`;
-    b.addEventListener("click", () => { modal.classList.remove("open"); playEpisode(ep, name); });
+    b.addEventListener("click", () => {
+      modal.classList.remove("open");
+      startPlaying({ kind: "series", id: s.id, name: s.name, cat: s.cat, logo: s.logo,
+                     ep_id: ep.id, ep_name: ep.title || ("Episode " + ep.num), ep_num: ep.num, season: se.season }, 0);
+    });
     wrap.appendChild(b);
   }
 }
 
-// ---- controls ---------------------------------------------------------------
+// ===== search ================================================================
+let searchT = null;
+searchEl.addEventListener("input", () => { clearTimeout(searchT); searchT = setTimeout(doSearch, 250); });
+async function doSearch() {
+  const q = searchEl.value.trim();
+  if (tab === "live") { renderLive(); return; }
+  if (q.length < 2) { renderRails(data[tab] || []); return; }
+  statusEl.style.display = "block"; statusEl.textContent = "Searching…";
+  try {
+    const items = await getJSON(api((tab === "movies" ? "/api/vod?q=" : "/api/series?q=") + encodeURIComponent(q)));
+    renderGrid(items);
+  } catch (e) { statusEl.textContent = "Search failed: " + e.message; }
+}
+
+// ===== boot ==================================================================
 $("#refreshBtn").addEventListener("click", async () => {
-  for (const k of Object.keys(state)) state[k].loaded = false;
-  if (tab === "live") await fetch("/api/live?refresh=1").catch(() => {});
+  data = { live: null, movies: null, shows: null };
+  if (tab === "live") { try { await fetch(api("/api/live?refresh=1")); } catch (e) {} }
   loadTab();
 });
-let searchT = null;
-searchEl.addEventListener("input", () => { clearTimeout(searchT); searchT = setTimeout(renderContent, 150); });
-
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
-
-// ---- boot -------------------------------------------------------------------
-const last = recall("lastLabel");
-if (last) nowName.textContent = last;
-loadTab();
+initProfiles();

@@ -11,3 +11,6 @@ __pycache__/
 
 # cred backups
 *.bak.*
+
+# per-profile watch history / resume data
+player-data/

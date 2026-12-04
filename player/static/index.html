@@ -14,42 +14,51 @@
 </head>
 <body>
 <div id="app">
-  <header id="topbar">
-    <div class="brand">Cloud&nbsp;TV</div>
-    <nav id="tabs">
-      <button class="tab active" data-tab="live">Live</button>
-      <button class="tab" data-tab="movies">Movies</button>
-      <button class="tab" data-tab="shows">Shows</button>
-    </nav>
-    <div id="nowName" class="now"></div>
-    <button id="refreshBtn" class="iconbtn" title="Refresh" aria-label="Refresh">⟳</button>
-    <button id="menuBtn" class="iconbtn" aria-label="Browse">☰</button>
-  </header>
+  <!-- ===== BROWSE ===== -->
+  <section id="browse">
+    <header id="topbar">
+      <div class="brand">Cloud&nbsp;TV</div>
+      <nav id="tabs">
+        <button class="tab active" data-tab="live">Live</button>
+        <button class="tab" data-tab="movies">Movies</button>
+        <button class="tab" data-tab="shows">Shows</button>
+      </nav>
+      <div class="spacer"></div>
+      <div class="searchbox">
+        <input id="search" type="search" placeholder="Search…" autocomplete="off">
+      </div>
+      <button id="profileBtn" class="avatar" title="Switch profile"></button>
+      <button id="teslaBtn" class="iconbtn" title="Tesla mode">🚗</button>
+      <button id="refreshBtn" class="iconbtn" title="Refresh">⟳</button>
+    </header>
+    <div id="chips" class="chips"></div>
+    <main id="browseBody" class="browse-body">
+      <div id="status" class="status">Loading…</div>
+    </main>
+  </section>
 
-  <main id="stage">
+  <!-- ===== PLAYER ===== -->
+  <section id="player" class="player-view">
+    <div class="player-bar">
+      <button id="backBtn" class="iconbtn">←</button>
+      <div id="nowName" class="now"></div>
+    </div>
     <div id="playerWrap">
       <video id="video" playsinline webkit-playsinline controls></video>
-      <div id="overlay" class="overlay">
-        <div class="overlay-inner">
-          <div class="big">Cloud TV</div>
-          <div class="sub">Pick something to watch</div>
-        </div>
-      </div>
       <div id="spinner" class="spinner hidden"></div>
     </div>
-  </main>
+  </section>
 
-  <aside id="drawer" class="drawer">
-    <div class="drawer-head">
-      <input id="search" type="search" placeholder="Search…" autocomplete="off">
+  <!-- ===== who's watching ===== -->
+  <div id="profilePicker" class="picker">
+    <div class="picker-inner">
+      <div class="picker-title">Who's watching?</div>
+      <div id="profileGrid" class="profile-grid"></div>
+      <button id="editProfiles" class="picker-edit">✎ Edit names</button>
     </div>
-    <div id="cats" class="cats"></div>
-    <div id="content" class="content"></div>
-    <div id="listStatus" class="liststatus">Loading…</div>
-  </aside>
-  <div id="scrim" class="scrim"></div>
+  </div>
 
-  <!-- series detail -->
+  <!-- ===== series detail ===== -->
   <div id="seriesModal" class="modal">
     <div class="modal-card">
       <div class="modal-head">
