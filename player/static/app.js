@@ -15,6 +15,12 @@ const ICON = {
   check: '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg>',
 };
 
+/* Apple devices (Safari/WebKit) get their own built-in HLS player: mature, and it decodes
+   HEVC. Everywhere else hls.js, which is solid on growing playlists, where Chrome's
+   newer built-in HLS can fail to parse segments. */
+const NATIVE_HLS = /Apple/.test(navigator.vendor || "") &&
+                   !!document.createElement("video").canPlayType("application/vnd.apple.mpegurl");
+
 /* Can this device decode HEVC (and Dolby audio)? Safari on iPad: yes. Tesla: usually not. */
 const HEVC_OK = (() => {
   const v = document.createElement("video");
@@ -26,7 +32,7 @@ const HEVC_OK = (() => {
 const S = {
   tab: null, profile: null, profiles: [],
   live: null, vod: { movies: null, shows: null },
-  prog: {}, favs: {}, genre: "All", liveShown: [],
+  prog: {}, favs: {}, hidden: {}, genre: "All", liveShown: [],
   playing: null, resume: 0, offset: 0, total: 0,
 };
 let hls = null, saveTimer = null, heroTimer = null, idleTimer = null, stallTimer = null, toastTimer = null;
@@ -72,10 +78,11 @@ function toast(msg) {
 }
 
 /* ============================================================ profiles */
+const LOCK_SVG = '<svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>';
 async function initProfiles() {
   try { S.profiles = await getJSON("/api/profiles"); } catch (e) { S.profiles = []; }
   const saved = S.profiles.find((p) => p.id === LS.get("profileId"));
-  saved ? setProfile(saved) : showPicker();
+  saved && saved.open ? setProfile(saved) : showPicker();
 }
 function setProfile(p) {
   S.profile = p;
@@ -87,38 +94,153 @@ function setProfile(p) {
   av.setAttribute("aria-label", "Profile: " + p.name + ". Switch profile");
   $("#picker").hidden = true;
   document.body.classList.remove("locked");
-  S.live = null; S.vod = { movies: null, shows: null }; S.favs = {};
+  S.live = null; S.vod = { movies: null, shows: null }; S.favs = {}; S.hidden = {};
   loadFavs();
+  getJSON(api("/api/hidden")).then((h) => { S.hidden = h || {}; }).catch(() => {});
   setTab(LS.get("tab") || "live", true);
+  checkBedtime();
+  checkRenewal();
   idle(prefetch);
 }
 let editing = false;
 function showPicker() {
+  $("#bedtime").hidden = true;
   const grid = $("#profileGrid");
   grid.innerHTML = "";
   for (const p of S.profiles) {
     const b = h("button", "profile");
-    b.innerHTML = `<span class="pav" style="background:${esc(p.color)}">${esc((p.name || "?").charAt(0).toUpperCase())}</span>
+    b.innerHTML = `<span class="pav" style="background:${esc(p.color)}">${esc((p.name || "?").charAt(0).toUpperCase())}${p.locked ? `<span class="lock" aria-label="PIN locked">${LOCK_SVG}</span>` : ""}</span>
       <span class="pnm">${esc(p.name)}</span>${p.kind === "kids" ? '<span class="kid-tag">Kids</span>' : ""}`;
-    b.addEventListener("click", () => (editing ? renameProfile(p) : setProfile(p)));
+    b.addEventListener("click", () => (editing ? editProfile(p) : chooseProfile(p)));
     grid.appendChild(b);
   }
   $("#picker").classList.toggle("editing", editing);
-  $("#editProfiles").textContent = editing ? "Done" : "Edit names";
+  $("#editProfiles").textContent = editing ? "Done" : "Edit profiles";
   $("#picker").hidden = false;
   document.body.classList.add("locked");
 }
-async function renameProfile(p) {
-  const name = prompt("Name for this profile", p.name);
-  if (!name || !name.trim()) return;
-  try {
-    S.profiles = await (await fetch("/api/profiles", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: p.id, name: name.trim() }) })).json();
-  } catch (e) {}
-  if (S.profile && S.profile.id === p.id) { S.profile = S.profiles.find((x) => x.id === p.id); $("#profileBtn").textContent = S.profile.name.charAt(0).toUpperCase(); }
-  showPicker();
+async function chooseProfile(p) {
+  try { await fetch("/api/lock", { method: "POST" }); } catch (e) {}    // switching profile locks the grown-ups again
+  if (p.locked && !(await askPin(p.id, `Enter ${p.name}’s PIN`))) return;
+  try { S.profiles = await getJSON("/api/profiles"); } catch (e) {}
+  setProfile(S.profiles.find((x) => x.id === p.id) || p);
 }
-$("#editProfiles").addEventListener("click", () => { editing = !editing; showPicker(); });
+const parentLocked = () => S.profiles.some((p) => p.kind !== "kids" && p.locked) &&
+                           !S.profiles.some((p) => p.kind !== "kids" && p.locked && p.open);
+$("#editProfiles").addEventListener("click", async () => {
+  if (!editing && parentLocked() && !(await askPin("*", "Enter a grown-up’s PIN"))) return;
+  try { S.profiles = await getJSON("/api/profiles"); } catch (e) {}
+  editing = !editing; showPicker();
+});
 $("#profileBtn").addEventListener("click", () => { editing = false; showPicker(); });
+$("#btSwitch").addEventListener("click", () => { editing = false; showPicker(); });
+
+/* 4-digit PIN pad. id "*" accepts any grown-up's PIN. Resolves true when unlocked. */
+function askPin(id, title) {
+  return new Promise((resolve) => {
+    const pad = $("#pinPad"), dots = $$(".pin-dots i", pad), err = $("#pinErr");
+    let pin = "";
+    $("#pinTitle").textContent = title;
+    err.textContent = "";
+    const draw = () => dots.forEach((d, i) => d.classList.toggle("on", i < pin.length));
+    const done = (ok) => { pad.hidden = true; document.removeEventListener("keydown", onKey, true); resolve(ok); };
+    const press = async (k) => {
+      if (k === "cancel") return done(false);
+      if (k === "del") { pin = pin.slice(0, -1); return draw(); }
+      if (!/^\d$/.test(k) || pin.length >= 4) return;
+      pin += k; draw();
+      if (pin.length < 4) return;
+      try {
+        const r = await fetch("/api/unlock", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, pin }) });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok && d.ok) return done(true);
+        err.textContent = d.error || "That PIN isn’t right.";
+      } catch (e) { err.textContent = "Couldn’t check the PIN. Try again."; }
+      const box = $(".pin-dots", pad);
+      box.classList.remove("shake"); void box.offsetWidth; box.classList.add("shake");
+      pin = ""; setTimeout(draw, 250);
+    };
+    const onKey = (e) => {
+      if (/^\d$/.test(e.key)) { e.preventDefault(); press(e.key); }
+      else if (e.key === "Backspace") { e.preventDefault(); press("del"); }
+      else if (e.key === "Escape") { e.preventDefault(); press("cancel"); }
+    };
+    $$(".pin-keys button", pad).forEach((b) => { b.onclick = () => press(b.dataset.k || b.textContent.trim()); });
+    document.addEventListener("keydown", onKey, true);
+    pin = ""; draw(); pad.hidden = false;
+  });
+}
+
+/* profile settings: name, PIN (grown-ups), bedtime (kids) */
+function editProfile(p) {
+  const box = $("#profEdit"), kids = p.kind === "kids";
+  $("#peTitle").textContent = kids ? "Kids profile" : "Profile";
+  $("#peName").value = p.name;
+  $("#pePinRow").hidden = kids;
+  $("#peBedRow").hidden = !kids;
+  $("#pePin").value = "";
+  $("#pePin").placeholder = p.locked ? "New PIN (4 numbers)" : "4 numbers";
+  $("#pePinHint").textContent = p.locked ? "PIN is on. Type a new one to change it." : "Kids will need this PIN to open this profile.";
+  $("#pePinOff").hidden = !p.locked;
+  $("#peBed").value = p.bedtime || "";
+  $("#peErr").textContent = "";
+  const save = async (extra) => {
+    const body = { id: p.id, name: $("#peName").value.trim() || p.name, ...extra };
+    if (kids) body.bedtime = $("#peBed").value;
+    const pin = $("#pePin").value.trim();
+    if (!kids && pin && extra.pin === undefined) {
+      if (!/^\d{4}$/.test(pin)) { $("#peErr").textContent = "A PIN is 4 numbers."; return; }
+      body.pin = pin;
+    }
+    try {
+      const r = await fetch("/api/profiles", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const d = await r.json();
+      if (!r.ok) { $("#peErr").textContent = d.error || "Couldn’t save."; return; }
+      S.profiles = d;
+      if (S.profile && S.profile.id === p.id) S.profile = d.find((x) => x.id === p.id);
+      box.hidden = true; showPicker();
+    } catch (e) { $("#peErr").textContent = "Couldn’t save. Try again."; }
+  };
+  $("#peForm").onsubmit = (e) => { e.preventDefault(); save({}); };
+  $("#pePinOff").onclick = () => save({ pin: "" });
+  $("#peCancel").onclick = () => { box.hidden = true; };
+  box.hidden = false;
+  setTimeout(() => $("#peName").focus(), 50);
+}
+
+/* bedtime: a kids profile rests from its bedtime until 6:30 */
+function bedtimeNow(p) {
+  if (!p || p.kind !== "kids" || !p.bedtime) return false;
+  const [hh, mm] = p.bedtime.split(":").map(Number);
+  const d = new Date(), now = d.getHours() * 60 + d.getMinutes(), bt = hh * 60 + mm, wake = 6 * 60 + 30;
+  return bt > wake ? (now >= bt || now < wake) : (now >= bt && now < wake);
+}
+function checkBedtime() {
+  const on = bedtimeNow(S.profile) && $("#picker").hidden;
+  $("#bedtime").hidden = !on;
+  if (!on) return false;
+  $("#btText").textContent = `Cloud TV is resting until 6:30 in the morning. Sleep well, ${S.profile.name}.`;
+  if (!$("#player").hidden) history.back();
+  return true;
+}
+setInterval(checkBedtime, 60000);
+
+/* a gentle reminder before the TV subscription runs out */
+async function checkRenewal() {
+  let a = {};
+  try { a = await getJSON("/api/account"); } catch (e) { return; }
+  const exp = parseInt(a.exp, 10);
+  const b = $("#banner");
+  if (!exp) { b.hidden = true; return; }
+  const days = (exp * 1000 - Date.now()) / 864e5;
+  const when = new Date(exp * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "long" });
+  if (days > 21 || LS.get("bannerOff") === new Date().toDateString()) { b.hidden = true; return; }
+  b.innerHTML = `<span>${days < 0 ? `Your TV subscription ended on ${esc(when)}. Renew it with your provider to keep watching.`
+                                    : `Your TV subscription ends on ${esc(when)}. Renew it with your provider to keep watching.`}</span>
+                 <button type="button">Not now</button>`;
+  $("button", b).onclick = () => { LS.set("bannerOff", new Date().toDateString()); b.hidden = true; };
+  b.hidden = false;
+}
 
 /* ========================================================== favourites */
 async function loadFavs() {
@@ -169,7 +291,6 @@ function setTab(t, force) {
   $("#liveView").hidden = t !== "live";
   $("#vodView").hidden = t === "live";
   $("#results").hidden = true;
-  $("#hero").hidden = false; $("#rails").hidden = false;
   $("#status").hidden = true;
   stopHero();
   window.scrollTo(0, 0);
@@ -376,8 +497,10 @@ function renderVod(kind, rails) {
     if (!r.items || !r.items.length) continue;
     const sec = h("section", "rail");
     sec.innerHTML = `<h2>${esc(cleanTitle(r.title))}</h2>`;
+    const items = r.items.filter((it) => !isHidden(it));
+    if (!items.length) continue;
     const strip = h("div", "strip");
-    for (const it of r.items) strip.appendChild(poster(it));
+    for (const it of items) strip.appendChild(poster(it));
     sec.appendChild(strip);
     frag.appendChild(sec);
   }
@@ -391,6 +514,7 @@ function poster(it) {
   let extra = "";
   if (pr && pr.done) extra = `<span class="seen" aria-label="Watched">${ICON.check}</span>`;
   else if (pr && pr.dur && pr.pos > 30) extra = `<span class="pbar"><i style="width:${Math.min(100, (pr.pos / pr.dur) * 100).toFixed(1)}%"></i></span>`;
+  if (it.series && pr && pr.t && +it.added > pr.t + 60) extra += `<span class="newep">New episodes</span>`;
   b.innerHTML = `<span class="poster-art"><span class="poster-ph">${esc(it.name)}</span>${imgTag(it.logo, 220, "", it.name)}${extra}</span>
     <span class="poster-name">${esc(it.name)}</span>`;
   b.addEventListener("click", () => (it.resume ? playResume(it) : openSheet(it)));
@@ -404,7 +528,7 @@ function renderHero(kind, rails) {
   const hero = $("#hero");
   const pick = (re) => rails.find((r) => re.test(cleanTitle(r.title)));
   const src = pick(/^Recommended/) || pick(/^New/) || rails.find((r) => r.items && r.items.length) || { items: [] };
-  const feats = src.items.filter((i) => i.logo).slice(0, 5);
+  const feats = src.items.filter((i) => i.logo && !isHidden(i)).slice(0, 5);
   if (!feats.length) { hero.innerHTML = ""; hero.style.height = "calc(var(--top) + 30px)"; return; }
   hero.style.height = "";
   hero.innerHTML = `<div class="hero-art"></div><div class="hero-shade"></div>
@@ -518,6 +642,7 @@ async function openSheet(it) {
   bd.hidden = true; bd.removeAttribute("src");
   setPlayButton(it, null);
   setFavButton(it);
+  setHideButton(it);
   sh.hidden = false;
   document.body.classList.add("locked");
   pushView("sheet");
@@ -532,6 +657,23 @@ async function openSheet(it) {
   if (d.cast) $("#sheetCast").textContent = "Starring " + d.cast.split(",").slice(0, 5).map((s) => s.trim()).join(", ");
   if (it.series) renderSeasons(it, d.seasons || []);
   setPlayButton(it, d);
+}
+const isHidden = (it) => !!S.hidden[(it.series ? "series:" : "movie:") + it.id];
+function setHideButton(it) {
+  const b = $("#sheetHide"), kind = it.series ? "series" : "movie";
+  const draw = () => { const on = isHidden(it); b.setAttribute("aria-pressed", on ? "true" : "false");
+                       b.setAttribute("aria-label", on ? "Show this again" : "Not for me"); b.title = on ? "Show this again" : "Not for me"; };
+  draw();
+  b.onclick = async () => {
+    const on = !isHidden(it);
+    try {
+      S.hidden = await (await fetch(api("/api/hidden"), { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind, id: it.id, cat: it.cat || "", on }) })).json();
+    } catch (e) {}
+    draw();
+    S.vod[kind === "movie" ? "movies" : "shows"] = null;
+    if (on) { history.back(); toast("Got it. We’ll show less like this."); setTimeout(() => S.tab !== "live" && loadVod(S.tab), 300); }
+  };
 }
 function setFavButton(it) {
   const b = $("#sheetFav"), kind = it.series ? "series" : "movie";
@@ -604,6 +746,7 @@ $$("#sheet [data-close]").forEach((e) => e.addEventListener("click", () => histo
 /* ============================================================= player */
 function playLive(c) {
   startPlaying({ kind: "live", id: c.id, key: c.key, name: c.name, cat: c.cat, num: c.num, logo: c.logo,
+                 arch: c.arch || 0, archId: c.archId || null, ch: c,
                  sources: c.sources || [{ id: c.id, label: "HD" }], src: 0, dead: [] }, 0);
 }
 function playMovie(it, resume) {
@@ -633,6 +776,15 @@ function setChrome(m) {
   if (live) { const c = epg.get(String(m.id)); if (c) { const { cur } = nowNext(c.list); if (cur) $("#nowSub").textContent = "Now: " + cur.title; } }
   const fb = $("#favBtn");
   fb.setAttribute("aria-pressed", live && isFav("live", m.key) ? "true" : "false");
+  $("#restartBtn").hidden = !(live && m.arch > 0);
+  $("#liveBtn").hidden = m.kind !== "catchup";
+  if (m.kind === "catchup") {
+    $("#nowName").textContent = m.name;
+    $("#nowSub").textContent = `${m.ch.name}, from ${hhmm(m.start)}`;
+  }
+  const arch = (m.ch && m.ch.arch) || 0;
+  $("#mgTabs").hidden = !arch;
+  if (!arch) setMgTab("channels");
   renderSources();
 }
 function renderSources() {
@@ -659,6 +811,8 @@ $("#srcBtn").addEventListener("click", (e) => {
 document.addEventListener("click", (e) => { if (!e.target.closest(".src-wrap")) $("#srcMenu").hidden = true; });
 
 async function startPlaying(m, pos) {
+  if (bedtimeNow(S.profile)) { checkBedtime(); return; }
+  if (S.upNextClear) S.upNextClear();
   const P = $("#player");
   const wasOpen = !P.hidden;
   if (wasOpen) saveProgress();
@@ -709,7 +863,7 @@ function load(url, isHls, isVodHls) {
     v.play().catch(() => {});
   };
   armStall(m);
-  if (isHls && v.canPlayType("application/vnd.apple.mpegurl")) {
+  if (isHls && (NATIVE_HLS || !(window.Hls && Hls.isSupported())) && v.canPlayType("application/vnd.apple.mpegurl")) {
     v.src = url; v.addEventListener("loadedmetadata", onMeta, { once: true });      // Safari/iPad: native HLS
   } else if (isHls && window.Hls && Hls.isSupported()) {
     hls = new Hls({ maxBufferLength: 30, backBufferLength: 30, startPosition: isVodHls ? (S.resume || 0) : -1,
@@ -735,6 +889,65 @@ function load(url, isHls, isVodHls) {
   }
   clearInterval(saveTimer);
   saveTimer = setInterval(saveProgress, 10000);
+}
+
+/* ---- start over & catch-up (channels the provider records) ---- */
+async function startCatchup(ch, prog) {
+  const P = $("#player");
+  const m = { kind: "catchup", id: ch.archId || ch.id, ch, name: prog.title || ch.name, start: prog.start, end: prog.end };
+  S.playing = m; S.resume = 0; S.offset = 0; S.total = Math.max(0, prog.end - prog.start);
+  if (P.hidden) { P.hidden = false; document.body.classList.add("locked"); pushView("player"); }
+  P.classList.remove("guide-open");
+  setChrome(m);
+  $("#playerError").hidden = true;
+  wake(); teardown(false); $("#spinner").hidden = false;
+  try {
+    const r = await getJSON(api(`/api/catchup?id=${m.id}&start=${prog.start}&end=${prog.end}`));
+    if (S.playing !== m) return;
+    load(r.url, true, true);
+  } catch (e) {
+    if (S.playing !== m) return;
+    playerError("This programme isn’t available to catch up", "Your TV service doesn’t have a recording of it. Try another programme, or go back to live.");
+  }
+}
+$("#restartBtn").addEventListener("click", async () => {
+  const m = S.playing;
+  if (!m || m.kind !== "live") return;
+  let c = epg.get(String(m.id));
+  if (!c) { try { const d = await getJSON(api("/api/epg?ids=" + m.id)); c = { list: d[m.id] || [] }; epg.set(String(m.id), { ...c, at: Date.now() }); } catch (e) { c = { list: [] }; } }
+  const { cur } = nowNext(c.list || []);
+  if (!cur) return toast("No programme times for this channel yet.");
+  startCatchup(m.ch, cur);
+});
+$("#liveBtn").addEventListener("click", () => { const m = S.playing; if (m && m.ch) playLive(m.ch); });
+
+let mgTab = "channels";
+function setMgTab(t) {
+  mgTab = t;
+  $$("#mgTabs button").forEach((b) => b.classList.toggle("on", b.dataset.mg === t));
+}
+$$("#mgTabs button").forEach((b) => b.addEventListener("click", () => { setMgTab(b.dataset.mg); drawMiniGuide(); }));
+async function drawEarlier() {
+  const g = $("#mgBody"), ch = S.playing && S.playing.ch;
+  if (!ch) return;
+  g.innerHTML = '<div class="status" style="padding:30px 10px">Loading earlier programmes…</div>';
+  let list = [];
+  try { list = await getJSON(api("/api/schedule?id=" + (ch.archId || ch.id))); } catch (e) {}
+  if (mgTab !== "earlier") return;
+  if (!list.length) { g.innerHTML = '<div class="status" style="padding:30px 10px">No recordings on this channel yet.</div>'; return; }
+  g.innerHTML = "";
+  let lastDay = "";
+  const today = new Date().toDateString(), yest = new Date(Date.now() - 864e5).toDateString();
+  for (const p of list) {
+    const d = new Date(p.start * 1000), ds = d.toDateString();
+    if (ds !== lastDay) {
+      lastDay = ds;
+      g.appendChild(h("div", "prog day", ds === today ? "Today" : ds === yest ? "Yesterday" : d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "short" })));
+    }
+    const b = h("button", "prog", `<b>${hhmm(p.start)}</b><span>${esc(p.title || "Programme")}</span>`);
+    b.onclick = () => startCatchup(ch, p);
+    g.appendChild(b);
+  }
 }
 
 /* a channel version that doesn't start within 12 s counts as dead */
@@ -770,6 +983,8 @@ async function failover(why) {
   if (S.playing !== m) return;
   if (acct.max && acct.active >= acct.max) {
     playerError("Your TV service is busy", `Your plan plays ${acct.max === 1 ? "one thing" : acct.max + " things"} at a time. If someone is watching on another device, stop it there and try again.`);
+  } else if (m.kind === "catchup") {
+    playerError("This programme isn’t available to catch up", "Try another programme, or go back to live.");
   } else if (m.kind === "live") {
     playerError("This channel isn’t on right now", m.sources.length > 1 ? `None of its ${m.sources.length} versions are sending a picture. Try another channel, or come back later.` : "Try another channel, or come back in a few minutes.");
   } else {
@@ -787,7 +1002,7 @@ function teardown(save = true) {
 }
 function saveProgress() {
   const m = S.playing, v = $("#video");
-  if (!m || m.kind === "live" || v.currentTime < 5) return;
+  if (!m || (m.kind !== "movie" && m.kind !== "series") || v.currentTime < 5) return;
   const dur = S.total || (isFinite(v.duration) ? v.duration : 0);
   if (!dur) return;
   const pos = S.offset + v.currentTime;
@@ -809,6 +1024,7 @@ function playerError(title, body) {
   const n = $('[data-e="next"]', box); if (n) n.onclick = () => zap(1);
 }
 function closePlayer() {
+  if (S.upNextClear) S.upNextClear();
   teardown(true);
   try { navigator.sendBeacon ? navigator.sendBeacon("/api/stop") : fetch("/api/stop", { method: "POST", keepalive: true }); } catch (e) {}
   const P = $("#player");
@@ -830,13 +1046,28 @@ vid.addEventListener("pause", saveProgress);
 vid.addEventListener("ended", () => {
   saveProgress();
   const m = S.playing;
-  if (m && m.kind === "series") {         // roll straight into the next episode
+  if (m && m.kind === "series") {         // "Next episode" card, plays itself after 10 s
     getDetails({ id: m.id, series: true }).then((d) => {
       const n = nextEpisode(d.seasons || [], m.ep_id);
-      if (n && S.playing === m) playEpisode({ id: m.id, name: m.name, cat: m.cat, logo: m.logo }, n.se, n.ep, 0);
+      if (n && S.playing === m) showUpNext(m, n);
     });
   }
 });
+function showUpNext(m, n) {
+  const box = $("#upNext"), bar = $("#unBar");
+  $("#unTitle").textContent = [epLabel(n.se.season, n.ep.num), n.ep.title].filter(Boolean).join("  ");
+  box.hidden = false;
+  bar.style.transition = "none"; bar.style.width = "0%";
+  requestAnimationFrame(() => requestAnimationFrame(() => { bar.style.transition = "width 10s linear"; bar.style.width = "100%"; }));
+  let timer = null;
+  const clear = () => { clearTimeout(timer); box.hidden = true; S.upNextClear = null; };
+  const go = () => { clear(); playEpisode({ id: m.id, name: m.name, cat: m.cat, logo: m.logo }, n.se, n.ep, 0); };
+  timer = setTimeout(go, 10000);
+  $("#unPlay").onclick = go;
+  $("#unCancel").onclick = clear;
+  S.upNextClear = clear;
+  wake();
+}
 vid.addEventListener("error", () => { if (!hls && S.playing && vid.getAttribute("src")) failover(); });
 
 /* chrome: hides itself while watching, wakes on any touch */
@@ -875,7 +1106,8 @@ $("#guideBtn").addEventListener("click", () => {
   wake();
 });
 function drawMiniGuide() {
-  const g = $("#miniGuide");
+  if (mgTab === "earlier") return drawEarlier();
+  const g = $("#mgBody");
   const list = (S.liveShown.length ? S.liveShown : S.live || []).slice(0, 400);
   g.innerHTML = "";
   const frag = document.createDocumentFragment();
@@ -886,30 +1118,58 @@ function drawMiniGuide() {
 }
 
 /* ============================================================== search */
+/* One search across channels, films and shows, from any tab. */
 let searchT = null;
 $("#search").addEventListener("input", () => { clearTimeout(searchT); searchT = setTimeout(runSearch, 220); });
+function endSearch() {
+  $("#results").hidden = true;
+  $("#liveView").hidden = S.tab !== "live";
+  $("#vodView").hidden = S.tab === "live";
+  $("#status").hidden = true;
+  if (S.tab === "live" && S.live) renderLive();
+}
 async function runSearch() {
   const q = $("#search").value.trim();
-  if (S.tab === "live") { if (S.live) renderLive(); return; }
+  if (q.length < 2 && !/^\d+$/.test(q)) return endSearch();
+  const ql = q.toLowerCase();
+  if (!S.live) { try { await swr(api("/api/live"), (d) => { S.live = d; }); } catch (e) {} }
+  const chans = (S.live || []).filter((c) => c.name.toLowerCase().includes(ql) || String(c.num || "") === q).slice(0, 8);
+  let films = [], shows = [];
+  if (q.length >= 2) {
+    try {
+      [films, shows] = await Promise.all([
+        getJSON(api("/api/vod?q=" + encodeURIComponent(q))).catch(() => []),
+        getJSON(api("/api/series?q=" + encodeURIComponent(q))).catch(() => []),
+      ]);
+    } catch (e) {}
+  }
+  if ($("#search").value.trim() !== q) return;
+  stopHero();
+  $("#liveView").hidden = true; $("#vodView").hidden = true;
   const res = $("#results");
-  if (q.length < 2) { res.hidden = true; $("#hero").hidden = false; $("#rails").hidden = false; $("#status").hidden = true; return; }
-  try {
-    const items = await getJSON(api((S.tab === "movies" ? "/api/vod?q=" : "/api/series?q=") + encodeURIComponent(q)));
-    if ($("#search").value.trim() !== q) return;
-    stopHero();
-    $("#hero").hidden = true; $("#rails").hidden = true; res.hidden = false;
-    $("#topbar").classList.add("solid");
-    if (!items.length) {
-      res.innerHTML = "";
-      showStatus(`Nothing matches “${q}”`, "Check the spelling, or try fewer words.");
-      return;
-    }
-    $("#status").hidden = true;
-    res.innerHTML = `<h2>Results for “${esc(q)}”</h2>`;
+  res.hidden = false;
+  $("#topbar").classList.add("solid");
+  res.innerHTML = "";
+  if (!chans.length && !films.length && !shows.length) {
+    showStatus(`Nothing matches “${q}”`, "Check the spelling, or try fewer words. Channel numbers work too.");
+    return;
+  }
+  $("#status").hidden = true;
+  res.appendChild(h("h2", "", `Results for “${esc(q)}”`));
+  if (chans.length) {
+    res.appendChild(h("h3", "", "Channels"));
+    const box = h("div", "ch-results");
+    chans.forEach((c) => box.appendChild(chRow(c)));
+    res.appendChild(box);
+  }
+  for (const [label, items] of [["Films", films.filter((i) => !isHidden(i))], ["Shows", shows.filter((i) => !isHidden(i))]]) {
+    if (!items.length) continue;
+    res.appendChild(h("h3", "", label));
     const grid = h("div", "grid");
-    for (const it of items) grid.appendChild(poster(it));
+    items.slice(0, 60).forEach((it) => grid.appendChild(poster(it)));
     res.appendChild(grid);
-  } catch (e) { showStatus("Search didn’t work", "Your TV service didn’t answer. Try again in a moment."); }
+    res.lastChild.style.marginBottom = "34px";
+  }
 }
 
 /* ============================================ history: back = close view */

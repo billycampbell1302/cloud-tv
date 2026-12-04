@@ -6,7 +6,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-RUN pip install --no-cache-dir flask==3.* requests==2.* gunicorn==23.* pillow==11.*
+RUN pip install --no-cache-dir flask==3.* requests==2.* gunicorn==23.* pillow==11.* tzdata
 
 COPY *.py ./
 COPY static ./static

@@ -25,7 +25,9 @@
   </form>
 </main>
 <script>
-  if (location.search.indexOf("e=1") > -1) document.getElementById("err").hidden = false;
+  var e = document.getElementById("err");
+  if (location.search.indexOf("e=1") > -1) e.hidden = false;
+  if (location.search.indexOf("e=2") > -1) { e.textContent = "Too many wrong tries. Wait 15 minutes, then try again."; e.hidden = false; }
 </script>
 </body>
 </html>

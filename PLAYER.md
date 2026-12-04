@@ -44,6 +44,30 @@ On iPhone/iPad: Share → **Add to Home Screen** for the app feel.
   **all stream traffic exits via the VPN**, with a killswitch (no leaks).
 - **redroid + ws-scrcpy** only run during self-heal (the `probe` profile).
 
+## Family controls
+
+- **PIN lock** for grown-up profiles: Who's watching → Edit profiles → tap a profile.
+  The box enforces it: a locked profile shows only kids content until its PIN is
+  entered (stays open 6 hours on that device; switching profile locks it again).
+- **Bedtime** for kids profiles (same place): Cloud TV rests until 6:30am.
+- Changing profiles needs a grown-up's PIN once any PIN is set.
+
+## Live extras
+
+- **Start over** and **Earlier** (catch-up) appear on channels your provider records.
+- **Not for me** (thumbs-down on a title) hides it and steers recommendations.
+- **Up next** card at the end of an episode; plays itself after 10 seconds.
+- Search finds channels (name or number), films and shows together.
+
+## Looks after itself
+
+- Updates install automatically, but **never while someone is watching**.
+- VPN check every 10 minutes: follows Surfshark if its server moves, restarts a stuck tunnel.
+- Nightly backup at 03:47 to `~/cloud-tv-backups` (last 14 nights).
+- Sign-in and PINs lock for 15 minutes after 5 wrong tries.
+- Renewal reminder in the app 3 weeks before the subscription ends.
+- New Surfshark key: `./scripts/14-vpn-key.sh`
+
 ## Curation (tune to taste)
 
 Create `/etc/cloud-tv/prefs.json` on the box and `docker compose up -d player`:

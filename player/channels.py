@@ -368,7 +368,11 @@ def build(streams, cats, keep, regions=("east", "anglia", "london"), uk_only=Tru
             labels[lab] = labels.get(lab, 0) + 1
             if labels[lab] > 1:
                 lab += f" {labels[lab]}"
-            sources.append({"id": s.get("stream_id"), "label": lab})
+            try:
+                arch = int(s.get("tv_archive_duration") or 0) if str(s.get("tv_archive") or "0") == "1" else 0
+            except (TypeError, ValueError):
+                arch = 0
+            sources.append({"id": s.get("stream_id"), "label": lab, "arch": arch})
         best_s, best_p, best_cat = vs[0]
         hit = f["hit"]
         if hit:
@@ -380,8 +384,11 @@ def build(streams, cats, keep, regions=("east", "anglia", "london"), uk_only=Tru
             g = genre_from_cat(best_cat, name)
             sec = g
         logo = next((s.get("stream_icon") for s, _, _ in vs if s.get("stream_icon")), "")
+        archived = [x for x in sources if x["arch"]]
         out.append({"id": best_s.get("stream_id"), "key": key, "name": name, "num": num,
-                    "logo": logo, "cat": best_cat, "g": g, "sec": sec, "sources": sources})
+                    "logo": logo, "cat": best_cat, "g": g, "sec": sec, "sources": sources,
+                    "arch": max((x["arch"] for x in archived), default=0),
+                    "archId": archived[0]["id"] if archived else None})
 
     out.sort(key=lambda c: (0, c["num"], c["name"].lower()) if c["num"] else
              (1, SEC_ORDER.index(c["sec"]) if c["sec"] in SEC_ORDER else 99, c["name"].lower()))

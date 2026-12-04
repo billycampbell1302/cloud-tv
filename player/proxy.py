@@ -51,7 +51,7 @@ app.secret_key = os.environ.get("UI_SECRET") or "dev-insecure-" + secrets.token_
 app.permanent_session_lifetime = timedelta(days=365)
 # /sw.js must stay reachable while signed out, or a device stuck on an old
 # cached copy of the app could never fetch the update that frees it.
-_OPEN = {"/login", "/healthz", "/livecheck", "/style.css", "/manifest.json", "/sw.js"}
+_OPEN = {"/login", "/healthz", "/livecheck", "/style.css", "/manifest.json", "/sw.js", "/busy"}
 
 @app.before_request
 def _auth_gate():
@@ -70,14 +70,49 @@ def _auth_gate():
     return Response('{"error": "Please sign in again."}', status=401, mimetype="application/json",
                     headers={"Clear-Site-Data": '"cache", "storage"', "Cache-Control": "no-store"})
 
+# ---- brute-force protection for the public sign-in page (and profile PINs) ---
+import ipaddress
+_fails = {}            # key -> [timestamps]
+_fails_lock = threading.Lock()
+FAIL_WINDOW, FAIL_MAX, FAIL_GLOBAL = 15 * 60, 5, 30
+
+def _client_ip():
+    ip = request.remote_addr or ""
+    try:
+        if ipaddress.ip_address(ip).is_private or ipaddress.ip_address(ip).is_loopback:
+            fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            if fwd:
+                return fwd     # behind Caddy on the box: trust its header
+    except ValueError:
+        pass
+    return ip
+
+def _locked_out(kind):
+    now = time.time()
+    with _fails_lock:
+        for k in list(_fails):
+            _fails[k] = [t for t in _fails[k] if now - t < FAIL_WINDOW]
+        mine = len(_fails.get(f"{kind}:{_client_ip()}", []))
+        everyone = sum(len(v) for k, v in _fails.items() if k.startswith(kind + ":"))
+    return mine >= FAIL_MAX or everyone >= FAIL_GLOBAL
+
+def _note_fail(kind):
+    with _fails_lock:
+        _fails.setdefault(f"{kind}:{_client_ip()}", []).append(time.time())
+    log.warning("failed %s attempt from %s", kind, _client_ip())
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
+        if _locked_out("login"):
+            return redirect("/login?e=2")
         if UI_PASS and secrets.compare_digest(request.form.get("password", ""), UI_PASS):
             session.permanent = True
             session["ok"] = True
             return redirect("/")
-        return redirect("/login?e=1")
+        _note_fail("login")
+        time.sleep(0.8)
+        return redirect("/login?e=2" if _locked_out("login") else "/login?e=1")
     return send_from_directory(STATIC_DIR, "login.html")
 
 @app.route("/logout")
@@ -282,7 +317,7 @@ def api_vod_cats():
 
 _T_PREFIX = re.compile(r"^\s*(?:(?:4k|uhd|fhd|hd|sd|en|eng|uk|us|multi(?:-?sub)?|vip|top|new)\s*[-|:»–]\s*)+", re.I)
 _T_TAGS = re.compile(r"\s*[\[(](?:4k|uhd|fhd|hd|hevc|h\.?265|multi[- ]?sub(?:s)?|subs?|en|eng|english|dual audio)[\])]\s*", re.I)
-_T_TAIL = re.compile(r"\s+(?:4k|uhd|hevc|h\.?265|fhd)\s*$", re.I)
+_T_TAIL = re.compile(r"(?:\s+(?:4k|uhd|hevc|h\.?265|fhd|multi(?:-?subs?)?|dual(?:\s*audio)?|vostfr|subbed))+\s*$", re.I)
 
 def clean_title(n):
     t = _T_TAIL.sub("", _T_TAGS.sub(" ", _T_PREFIX.sub("", n or ""))).strip(" -|")
@@ -494,6 +529,19 @@ import logging, subprocess, shutil, signal
 log = logging.getLogger("cloudtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+_activity = {"t": 0.0}
+
+def _active():
+    _activity["t"] = time.time()
+
+@app.route("/busy")
+def busy():
+    """For the box's own updater: is anyone watching? Not reachable through Caddy."""
+    if request.headers.get("X-Forwarded-For"):
+        abort(404)
+    running = any(j["proc"].poll() is None for j in _jobs.values())
+    return jsonify({"busy": running or time.time() - _activity["t"] < 90})
+
 class Upstream(Exception):
     """Provider refused or sent nothing playable. reason: offline|refused|unreachable"""
     def __init__(self, code, reason):
@@ -562,6 +610,7 @@ def play_raw():
 
 @app.route("/seg")
 def seg():
+    _active()
     u = request.args.get("u", "")
     if not u or not _is_allowed(u):
         abort(403)
@@ -639,23 +688,39 @@ def _note_media(kind, vid, info):
         MEDIA[f"{kind}:{vid}"] = {"v": v, "a": a, "dur": dur}
 
 def _probe(url):
+    """Read the file's tracks (one short connection). Picks the English audio
+    track, avoiding commentary / audio-description tracks."""
     try:
         out = subprocess.run(["ffprobe", "-v", "error", "-user_agent", UA,
-                              "-show_entries", "format=duration:stream=codec_type,codec_name",
+                              "-show_entries", "format=duration:stream=index,codec_type,codec_name:stream_tags=language,title",
                               "-of", "json", url], capture_output=True, timeout=30)
         j = json.loads(out.stdout or b"{}")
     except Exception:
         return {"v": "", "a": "", "dur": 0.0}
     st = j.get("streams", [])
+    auds = [x for x in st if x.get("codec_type") == "audio"]
+    def score(x):
+        t = {k.lower(): str(v).lower() for k, v in (x.get("tags") or {}).items()}
+        lang, title = t.get("language", ""), t.get("title", "")
+        english = lang in ("eng", "en", "english") or "english" in title
+        extra = any(w in title for w in ("commentary", "description", "descriptive", " ad", "narrat"))
+        return (0 if english else 1 if lang in ("", "und") else 2, 1 if extra else 0, x.get("index", 99))
+    pick = sorted(auds, key=score)[0] if auds else None
     return {"v": next((x.get("codec_name", "") for x in st if x.get("codec_type") == "video"), ""),
-            "a": next((x.get("codec_name", "") for x in st if x.get("codec_type") == "audio"), ""),
-            "dur": float((j.get("format") or {}).get("duration") or 0)}
+            "a": pick.get("codec_name", "") if pick else "",
+            "aidx": pick.get("index") if pick else None,
+            "langs": [((x.get("tags") or {}).get("language") or "?") for x in auds],
+            "dur": float((j.get("format") or {}).get("duration") or 0), "probed": True}
 
-def _media(kind, vid, url):
+def _media(kind, vid, url, tracks=False):
     k = f"{kind}:{vid}"
-    m = MEDIA.get(k)
-    if not m or not m.get("v"):
-        m = _probe(url)
+    m = MEDIA.get(k) or {}
+    if not m.get("v") or (tracks and not m.get("probed")):
+        pr = _probe(url)
+        if pr.get("v") or pr.get("probed"):
+            m = {**m, **{k2: v2 for k2, v2 in pr.items() if v2 not in ("", None, 0.0) or k2 in ("aidx", "probed")}}
+            if not m.get("dur"):
+                m["dur"] = pr.get("dur", 0)
         MEDIA[k] = m
     return m
 
@@ -680,7 +745,8 @@ def _touch(d):
         pass
 
 def _remux(kind, vid, start, url, m):
-    key = f"{'movie' if kind == 'movie' else 'ep'}-{int(vid)}-{int(start)}"
+    prefix = {"movie": "movie", "episode": "ep", "ts": "ts"}[kind]
+    key = f"{prefix}-{int(vid)}-{int(start)}"
     d = os.path.join(REMUX_DIR, key)
     idx = os.path.join(d, "index.m3u8")
     _stop_all(keep=key)
@@ -700,9 +766,10 @@ def _remux(kind, vid, start, url, m):
         hevc = m.get("v") in ("hevc", "h265")
         cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
                "-user_agent", UA, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
-        if start > 0:
+        if start > 0 and kind != "ts":           # catch-up URLs already start at the programme
             cmd += ["-ss", str(int(start))]
-        cmd += ["-i", url, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy"]
+        amap = f"0:{m['aidx']}" if isinstance(m.get("aidx"), int) else "0:a:0?"
+        cmd += ["-i", url, "-map", "0:v:0", "-map", amap, "-c:v", "copy"]
         if hevc:
             cmd += ["-tag:v", "hvc1"]
         cmd += (["-c:a", "copy"] if m.get("a") == "aac" else ["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
@@ -714,7 +781,7 @@ def _remux(kind, vid, start, url, m):
         errlog = open(os.path.join(d, "ffmpeg.log"), "wb")
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errlog, start_new_session=True)
         _jobs[key] = {"proc": proc, "dir": d, "last": time.time()}
-        log.info("remux start %s (video %s, audio %s, from %ss)", key, m.get("v") or "?", m.get("a") or "?", int(start))
+        log.info("remux start %s (video %s, audio %s track %s of %s, from %ss)", key, m.get("v") or "?", m.get("a") or "?", m.get("aidx"), m.get("langs"), int(start))
     return key, d
 
 def _wait_ready(key, d, timeout=30):
@@ -767,6 +834,8 @@ def api_vodplay():
         return jsonify({"mode": "direct", "url": f"/{'movie' if kind == 'movie' else 'episode'}/{vid}",
                         "duration": m.get("dur", 0), "offset": 0})
     hint = "hevc" if v in ("hevc", "h265") and not apple else ""
+    m = _media(kind, vid, url, tracks=True)     # which audio track is English?
+    v, a = m.get("v", v), m.get("a", a)
     if start > 0:   # already fully repackaged from the beginning? reuse it and seek
         full = f"{'movie' if kind == 'movie' else 'ep'}-{int(vid)}-0"
         try:
@@ -789,7 +858,7 @@ def api_vodplay():
     return jsonify({"mode": "hls", "url": f"/vod/{key}/index.m3u8", "offset": start,
                     "duration": m.get("dur", 0), "hint": hint})
 
-_KEY_RE = re.compile(r"^(movie|ep)-\d+-\d+$")
+_KEY_RE = re.compile(r"^(movie|ep|ts)-\d+-\d+$")
 _FILE_RE = re.compile(r"^(init\.mp4|seg\d{5}\.m4s)$")
 
 @app.route("/vod/<key>/index.m3u8")
@@ -812,6 +881,7 @@ def vod_index(key):
 
 @app.route("/vod/<key>/<fname>")
 def vod_file(key, fname):
+    _active()
     if not _KEY_RE.match(key) or not _FILE_RE.match(fname):
         abort(404)
     path = os.path.join(REMUX_DIR, key, fname)
@@ -822,6 +892,67 @@ def vod_file(key, fname):
         j["last"] = time.time()
     return send_file(path, mimetype="video/mp4" if fname.endswith(".mp4") else "video/iso.segment",
                      max_age=3600, conditional=True)
+
+# ---- catch-up / start over (for channels the provider records) --------------
+def _server_tz():
+    def b():
+        r = S.get(f"{PORTAL}/player_api.php", params={"username": USER, "password": PASS}, timeout=15)
+        return ((r.json() or {}).get("server_info") or {}).get("timezone") or "Europe/London"
+    try:
+        return _cached("server_tz", 86400, b)
+    except Exception:
+        return "Europe/London"
+
+@app.route("/api/schedule")
+def api_schedule():
+    """Earlier programmes on a recorded channel, newest first."""
+    sid = request.args.get("id", "")
+    if not sid.isdigit():
+        abort(400)
+    def b():
+        d = _api("get_simple_data_table", stream_id=sid) or {}
+        out = []
+        for e in d.get("epg_listings") or []:
+            try:
+                st, en = int(e.get("start_timestamp") or 0), int(e.get("stop_timestamp") or 0)
+            except (TypeError, ValueError):
+                continue
+            out.append({"title": _b64(e.get("title", "")).strip(), "start": st, "end": en,
+                        "archive": str(e.get("has_archive", "0")) == "1"})
+        return out
+    try:
+        items = _cached(f"sched:{sid}", 600, b)
+    except Exception:
+        return jsonify([])
+    now = time.time()
+    past = [x for x in items if x["end"] <= now + 1 and x["start"] < now and (x["archive"] or x["end"] > now - 7 * 86400)]
+    return jsonify(sorted(past, key=lambda x: -x["start"])[:80])
+
+@app.route("/api/catchup")
+def api_catchup():
+    sid, start, end = request.args.get("id", ""), request.args.get("start", ""), request.args.get("end", "")
+    if not (sid.isdigit() and start.isdigit() and end.isdigit()):
+        abort(400)
+    start, end = int(start), int(end)
+    from datetime import datetime
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(_server_tz())
+    except Exception:
+        tz = None
+    when = datetime.fromtimestamp(start, tz).strftime("%Y-%m-%d:%H-%M")
+    mins = max(1, int((min(end, time.time()) - start) // 60) + 2)
+    url = f"{PORTAL}/timeshift/{quote(USER, safe='')}/{quote(PASS, safe='')}/{mins}/{when}/{sid}.ts"
+    m = MEDIA.get(f"ts:{sid}:{start}") or _probe(url)
+    MEDIA[f"ts:{sid}:{start}"] = m
+    if not m.get("v"):
+        log.warning("catch-up %s at %s not available", sid, when)
+        return jsonify({"error": "This programme isn’t available to catch up.", "reason": "offline"}), 502
+    key, d = _remux("ts", sid, start, url, m)
+    if not _wait_ready(key, d):
+        _stop_all()
+        return jsonify({"error": "This programme isn’t available to catch up.", "reason": "offline"}), 502
+    return jsonify({"mode": "hls", "url": f"/vod/{key}/index.m3u8", "offset": 0, "duration": end - start})
 
 @app.route("/api/stop", methods=["POST", "GET"])
 def api_stop():
@@ -865,6 +996,7 @@ threading.Thread(target=_janitor, daemon=True).start()
 
 # direct play (MP4 with friendly codecs) keeps native seeking via Range
 def _range_proxy(url, what):
+    _active()
     _allow(url)
     fwd = {}
     if request.headers.get("Range"):
@@ -1045,13 +1177,34 @@ def _profiles():
         pass
     return DEFAULT_PROFILES
 
+PIN_TTL = 6 * 3600      # an unlocked adult profile stays open for 6 hours on that device
+
+def _pin_ok(p, pin):
+    import hashlib
+    rec = p.get("pin") or {}
+    if not rec or not pin:
+        return False
+    h = hashlib.sha256(f"{rec.get('salt')}|{pin}".encode()).hexdigest()
+    return secrets.compare_digest(h, rec.get("h", ""))
+
+def _is_open(p):
+    if not p.get("pin"):
+        return True
+    return (session.get("unl") or {}).get(p["id"], 0) > time.time()
+
+def _parent_present():
+    adults = [p for p in _profiles() if p.get("kind") != "kids"]
+    locked = [p for p in adults if p.get("pin")]
+    return not locked or any(_is_open(p) for p in locked)
+
 def _prof():
     pid = request.args.get("p") or request.cookies.get("profile") or ""
     profs = _profiles()
-    for p in profs:
-        if p["id"] == pid:
-            return p
-    return profs[0]
+    kids = next((x for x in profs if x.get("kind") == "kids"), profs[0])
+    p = next((x for x in profs if x["id"] == pid), None) \
+        or next((x for x in profs if x.get("kind") != "kids" and not x.get("pin")), None) or kids
+    # a PIN-locked profile that isn't unlocked on this device only ever sees kids content
+    return p if _is_open(p) else kids
 
 def _pid():
     return _prof()["id"]
@@ -1065,25 +1218,83 @@ def _gate(items):
         return [x for x in items if x.get("g") == "Kids" or is_kids(x.get("name", ""), x.get("cat", ""))]
     return items
 
+def _public(p):
+    return {"id": p["id"], "name": p["name"], "kind": p.get("kind", "adult"), "color": p.get("color", "#8FA8FF"),
+            "locked": bool(p.get("pin")), "open": _is_open(p), "bedtime": p.get("bedtime") or ""}
+
+def _save_profiles(profs):
+    with _io_lock:
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = PROFILES_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(profs, f)
+            os.replace(tmp, PROFILES_PATH)
+        except Exception:
+            pass
+
 @app.route("/api/profiles", methods=["GET", "POST"])
 def api_profiles():
     if request.method == "POST":
+        if not _parent_present():
+            return jsonify({"error": "Ask a grown-up to unlock their profile first."}), 403
+        import hashlib
         d = request.get_json(force=True, silent=True) or {}
         profs = _profiles()
         for p in profs:
-            if p["id"] == d.get("id"):
-                if d.get("name"):
-                    p["name"] = str(d["name"])[:24]
-                if d.get("color"):
-                    p["color"] = str(d["color"])[:9]
-        with _io_lock:
-            try:
-                with open(PROFILES_PATH, "w") as f:
-                    json.dump(profs, f)
-            except Exception:
-                pass
-        return jsonify(profs)
-    return jsonify(_profiles())
+            if p["id"] != d.get("id"):
+                continue
+            if d.get("name"):
+                p["name"] = str(d["name"]).strip()[:24]
+            if d.get("color"):
+                p["color"] = str(d["color"])[:9]
+            if "pin" in d and p.get("kind") != "kids":
+                pin = str(d["pin"] or "")
+                if pin == "":
+                    p.pop("pin", None)
+                elif re.fullmatch(r"\d{4}", pin):
+                    salt = secrets.token_hex(8)
+                    p["pin"] = {"salt": salt, "h": hashlib.sha256(f"{salt}|{pin}".encode()).hexdigest()}
+                    unl = dict(session.get("unl") or {}); unl[p["id"]] = time.time() + PIN_TTL
+                    session["unl"] = unl
+                else:
+                    return jsonify({"error": "A PIN is 4 numbers."}), 400
+            if "bedtime" in d and p.get("kind") == "kids":
+                bt = str(d["bedtime"] or "")
+                p["bedtime"] = bt if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", bt) else ""
+        _save_profiles(profs)
+        return jsonify([_public(p) for p in profs])
+    return jsonify([_public(p) for p in _profiles()])
+
+@app.route("/api/unlock", methods=["POST"])
+def api_unlock():
+    if _locked_out("pin"):
+        return jsonify({"error": "Too many wrong PINs. Wait 15 minutes."}), 429
+    d = request.get_json(force=True, silent=True) or {}
+    if d.get("id") == "*":               # "a grown-up's PIN" - whichever adult it belongs to
+        for p in _profiles():
+            if p.get("kind") != "kids" and p.get("pin") and _pin_ok(p, str(d.get("pin", ""))):
+                unl = dict(session.get("unl") or {}); unl[p["id"]] = time.time() + PIN_TTL
+                session["unl"] = unl
+                return jsonify({"ok": True, "id": p["id"]})
+        _note_fail("pin")
+        time.sleep(0.5)
+        return jsonify({"error": "That PIN isn’t right."}), 403
+    p = next((x for x in _profiles() if x["id"] == d.get("id")), None)
+    if not p:
+        return jsonify({"error": "No such profile."}), 404
+    if not p.get("pin") or _pin_ok(p, str(d.get("pin", ""))):
+        unl = dict(session.get("unl") or {}); unl[p["id"]] = time.time() + PIN_TTL
+        session["unl"] = unl
+        return jsonify({"ok": True})
+    _note_fail("pin")
+    time.sleep(0.5)
+    return jsonify({"error": "That PIN isn’t right."}), 403
+
+@app.route("/api/lock", methods=["POST"])
+def api_lock():
+    session["unl"] = {}
+    return ("", 204)
 
 # ---- adaptive recommendations (watch history, per profile) ------------------
 def _hist_path(pid):
@@ -1206,6 +1417,41 @@ def api_favs():
             pass
     return jsonify(favs)
 
+# ---- "Not for me": hidden from recommendations and rails, per profile ---------
+def _hid_path(pid):
+    return os.path.join(DATA_DIR, f"hidden_{pid}.json")
+
+def _load_hidden(pid):
+    try:
+        with open(_hid_path(pid)) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+@app.route("/api/hidden", methods=["GET", "POST"])
+def api_hidden():
+    pid = _pid()
+    if request.method == "GET":
+        return jsonify(_load_hidden(pid))
+    d = request.get_json(force=True, silent=True) or {}
+    kind, cid = d.get("kind"), d.get("id")
+    if kind not in ("movie", "series") or cid in (None, ""):
+        return jsonify({"error": "bad item"}), 400
+    with _io_lock:
+        h = _load_hidden(pid)
+        if d.get("on", True):
+            h[f"{kind}:{cid}"] = {"cat": d.get("cat", ""), "t": int(time.time())}
+        else:
+            h.pop(f"{kind}:{cid}", None)
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(_hid_path(pid) + ".tmp", "w") as f:
+                json.dump(h, f)
+            os.replace(_hid_path(pid) + ".tmp", _hid_path(pid))
+        except Exception:
+            pass
+    return jsonify(h)
+
 @app.route("/api/progress_all")
 def api_progress_all():
     return jsonify(_load_prog(_pid()))
@@ -1258,19 +1504,24 @@ def _reco(kind, pid):
         return rails
 
     now = time.time()
+    hidden = _load_hidden(pid)
+    hid_ids = {k.split(":", 1)[1] for k in hidden if k.startswith(want + ":")}
     aff = Counter()
     for h in hist:
         if h.get("cat"):
             aff[h["cat"]] += 1.0 / (1 + (now - h.get("t", now)) / 86400 / 14)
-    top = [c for c, _ in aff.most_common(4)]
-    foryou = _recent_sort([x for x in allitems
-                           if x.get("cat") in top and str(x["id"]) not in watched])[:24]
+    for k, h in hidden.items():          # "Not for me" pushes that kind of thing down
+        if k.startswith(want + ":") and h.get("cat"):
+            aff[h["cat"]] -= 0.6
+    top = [c for c, v in aff.most_common(6) if v > 0][:4]
+    foryou = _recent_sort([x for x in allitems if x.get("cat") in top
+                           and str(x["id"]) not in watched and str(x["id"]) not in hid_ids])[:24]
     if foryou:
         rails.append({"title": "✨ Recommended for you", "items": foryou})
     last = hist[-1]
     if last.get("cat"):
-        pool = _recent_sort([x for x in allitems
-                             if x.get("cat") == last["cat"] and str(x["id"]) != str(last["id"])])[:24]
+        pool = _recent_sort([x for x in allitems if x.get("cat") == last["cat"]
+                             and str(x["id"]) != str(last["id"]) and str(x["id"]) not in hid_ids])[:24]
         if pool:
             rails.append({"title": f"Because you watched {last['name']}", "items": pool})
     return rails
