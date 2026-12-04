@@ -62,7 +62,9 @@ On iPhone/iPad: Share → **Add to Home Screen** for the app feel.
 ## Looks after itself
 
 - Updates install automatically, but **never while someone is watching**.
-- VPN check every 10 minutes: follows Surfshark if its server moves, restarts a stuck tunnel.
+- VPN check every 10 minutes: a working tunnel is never touched; one that's broken for two
+  checks in a row is restarted (moving to an address Surfshark still lists, if ours has gone).
+- Films and channels that drop part-way pick up where they stopped by themselves.
 - Nightly backup at 03:47 to `~/cloud-tv-backups` (last 14 nights).
 - Sign-in and PINs lock for 15 minutes after 5 wrong tries.
 - Renewal reminder in the app 3 weeks before the subscription ends.

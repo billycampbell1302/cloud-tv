@@ -975,10 +975,28 @@ const WAIT_MS = 60000;
 async function account() { try { return await getJSON("/api/account?fresh=1"); } catch (e) { return {}; } }
 const slotFull = (a) => !!a.max && a.active >= a.max;
 
+/* Something that WAS playing dropped (connection blip, box restart): pick up
+   where it stopped instead of ending or freezing. At most 3 times in 2 minutes. */
+function canRecover(m) {
+  m.recov = (m.recov || []).filter((t) => Date.now() - t < 120000);
+  if (m.recov.length >= 3) return false;
+  m.recov.push(Date.now());
+  return true;
+}
+function recover(m) {
+  const v = $("#video");
+  toast("Reconnecting…");
+  if (m.kind === "live") return load(`/play/${m.sources[m.src].id}.m3u8`, true);
+  startPlaying(m, Math.max(0, Math.floor(S.offset + (v.currentTime || 0)) - 2));
+}
+
 async function failover(why) {
   const m = S.playing;
   if (!m) return;
   clearTimeout(stallTimer);
+  clearTimeout(S.midStall);
+  const started = $("#video").currentTime > 2;
+  if (started && (m.kind === "live" || m.kind === "movie" || m.kind === "series") && canRecover(m)) return recover(m);
   const acct = await account();
   if (S.playing !== m) return;
   const waits = m.kind === "live" || m.kind === "movie" || m.kind === "series";
@@ -1043,6 +1061,7 @@ function planBusy(m, acct) {
 function teardown(save = true) {
   clearInterval(saveTimer);
   clearTimeout(stallTimer);
+  clearTimeout(S.midStall);
   clearTimeout(S.waitTimer);
   if (save) saveProgress();
   if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
@@ -1091,12 +1110,21 @@ function closePlayer() {
   else if (S.live) renderLive();   // stars / favourites may have changed
 }
 const vid = $("#video");
-vid.addEventListener("playing", () => { $("#spinner").hidden = true; clearTimeout(stallTimer); if (S.playing) S.playing.waitUntil = 0; });
-vid.addEventListener("waiting", () => { $("#spinner").hidden = false; });
+vid.addEventListener("playing", () => { $("#spinner").hidden = true; clearTimeout(stallTimer); clearTimeout(S.midStall); if (S.playing) S.playing.waitUntil = 0; });
+vid.addEventListener("waiting", () => {
+  $("#spinner").hidden = false;
+  const m = S.playing;
+  clearTimeout(S.midStall);
+  // frozen part-way through for 20 s: reconnect
+  if (m && vid.currentTime > 2) S.midStall = setTimeout(() => { if (S.playing === m && vid.readyState < 3) failover(); }, 20000);
+});
 vid.addEventListener("pause", saveProgress);
 vid.addEventListener("ended", () => {
-  saveProgress();
   const m = S.playing;
+  // stopped well before the real end: the copy was cut short, so carry on
+  if (m && (m.kind === "movie" || m.kind === "series") && S.total &&
+      S.offset + vid.currentTime < S.total - Math.min(90, S.total * 0.05) && canRecover(m)) return recover(m);
+  saveProgress();
   if (m && m.kind === "series") {         // "Next episode" card, plays itself after 10 s
     getDetails({ id: m.id, series: true }).then((d) => {
       const n = nextEpisode(d.seasons || [], m.ep_id);

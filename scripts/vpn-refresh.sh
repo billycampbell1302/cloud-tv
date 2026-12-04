@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Keeps the Surfshark tunnel alive without anyone noticing:
-#   * if Surfshark moves the London server to a new address, follow it
-#   * if the tunnel is stuck unhealthy for two checks in a row, restart it
+#   * a healthy tunnel is left alone, always
+#   * if it is stuck unhealthy for two checks in a row, restart it (moving to
+#     an address Surfshark still lists, if ours has gone)
 # Runs every 10 minutes (cloud-tv-vpn.timer).
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -22,26 +23,30 @@ recreate() {
   $DC up -d --force-recreate gluetun player
 }
 
-# Surfshark changed address: only act if our IP is no longer one of theirs
+# A working tunnel is never touched. (Surfshark's name answers with a rotating
+# handful of its London addresses, so "our address isn't in this answer" on its
+# own means nothing, and restarting for it cut films and live TV mid-play.)
+case "$health" in
+  healthy|starting) rm -f "$STATE"; exit 0 ;;
+  missing)
+    DC="docker compose"; $DC version >/dev/null 2>&1 || DC="docker-compose"
+    $DC up -d gluetun player >/dev/null 2>&1; exit 0 ;;
+esac
+[ "$health" = "unhealthy" ] || { rm -f "$STATE"; exit 0; }
+
+n=$(( $(cat "$STATE" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$STATE"
+[ "$n" -ge 2 ] || exit 0
+
+# Broken for two checks in a row: if Surfshark no longer lists our address,
+# move to one it does, then restart the tunnel.
 if [ -n "$ips" ] && ! grep -qx "$cur" <<< "$ips"; then
   new=$(head -n1 <<< "$ips")
   owner=$(stat -c %U:%G "$ENV")
   sed -i "s/^WIREGUARD_ENDPOINT_IP=.*/WIREGUARD_ENDPOINT_IP=$new/" "$ENV"
   chown "$owner" "$ENV"; chmod 600 "$ENV"
-  log "Surfshark $host moved $cur -> $new; reconnecting"
-  recreate
-  rm -f "$STATE"
-  exit 0
+  log "Surfshark $host no longer lists $cur; moving to $new"
 fi
-
-if [ "$health" = "unhealthy" ]; then
-  n=$(( $(cat "$STATE" 2>/dev/null || echo 0) + 1 ))
-  echo "$n" > "$STATE"
-  if [ "$n" -ge 2 ]; then
-    log "VPN unhealthy for $n checks; restarting the tunnel"
-    recreate
-    rm -f "$STATE"
-  fi
-else
-  rm -f "$STATE"
-fi
+log "VPN unhealthy for $n checks; restarting the tunnel"
+recreate
+rm -f "$STATE"

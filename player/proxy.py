@@ -781,17 +781,16 @@ def _remux(kind, vid, start, url, m):
         if j and j["proc"].poll() is None:
             j["last"] = time.time(); _touch(d)
             return key, d
-        try:
-            if "#EXT-X-ENDLIST" in open(idx).read():
-                _touch(d)
-                return key, d            # already fully repackaged
-        except Exception:
-            pass
-        shutil.rmtree(d, ignore_errors=True)
+        if _complete(d):
+            _touch(d)
+            return key, d                # already fully repackaged
+        shutil.rmtree(d, ignore_errors=True)   # a cut-short copy is never reused
         os.makedirs(d, exist_ok=True)
         hevc = m.get("v") in ("hevc", "h265")
         cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-               "-user_agent", UA, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+               "-user_agent", UA, "-reconnect", "1", "-reconnect_streamed", "1",
+               "-reconnect_on_network_error", "1", "-reconnect_on_http_error", "403,429,5xx",
+               "-reconnect_delay_max", "20", "-rw_timeout", "30000000"]
         if start > 0 and kind != "ts":           # catch-up URLs already start at the programme
             cmd += ["-ss", str(int(start))]
         amap = f"0:{m['aidx']}" if isinstance(m.get("aidx"), int) else "0:a:0?"
@@ -807,8 +806,34 @@ def _remux(kind, vid, start, url, m):
         errlog = open(os.path.join(d, "ffmpeg.log"), "wb")
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errlog, start_new_session=True)
         _jobs[key] = {"proc": proc, "dir": d, "last": time.time()}
+        expect = 0.0 if kind == "ts" else max(0.0, float(m.get("dur") or 0) - start)
+        threading.Thread(target=_finish, args=(key, d, proc, expect), daemon=True).start()
         log.info("remux start %s (video %s, audio %s track %s of %s, from %ss)", key, m.get("v") or "?", m.get("a") or "?", m.get("aidx"), m.get("langs"), int(start))
     return key, d
+
+def _made(d):
+    """Seconds of picture repackaged so far."""
+    try:
+        return sum(float(x) for x in re.findall(r"#EXTINF:([\d.]+)", open(os.path.join(d, "index.m3u8")).read()))
+    except Exception:
+        return 0.0
+
+def _complete(d):
+    return os.path.exists(os.path.join(d, "done"))
+
+def _finish(key, d, proc, expect):
+    """Mark a copy complete only if ffmpeg finished cleanly AND it covers the
+    whole title. A copy cut short by a dropped connection would otherwise be
+    reused later and stop part-way through."""
+    rc = proc.wait()
+    got = _made(d)
+    ok = rc == 0 and (not expect or got >= expect - 60)
+    if ok:
+        try:
+            open(os.path.join(d, "done"), "w").write(f"{got:.0f}")
+        except Exception:
+            pass
+    log.info("remux %s ended rc=%s with %.0fs of %.0fs%s", key, rc, got, expect, "" if ok else " (cut short)")
 
 def _wait_ready(key, d, timeout=30):
     idx = os.path.join(d, "index.m3u8")
@@ -864,14 +889,11 @@ def api_vodplay():
     v, a = m.get("v", v), m.get("a", a)
     if start > 0:   # already fully repackaged from the beginning? reuse it and seek
         full = f"{'movie' if kind == 'movie' else 'ep'}-{int(vid)}-0"
-        try:
-            if "#EXT-X-ENDLIST" in open(os.path.join(REMUX_DIR, full, "index.m3u8")).read():
-                _stop_all()
-                _touch(os.path.join(REMUX_DIR, full))
-                return jsonify({"mode": "hls", "url": f"/vod/{full}/index.m3u8", "offset": 0,
-                                "seek": start, "duration": m.get("dur", 0), "hint": hint})
-        except Exception:
-            pass
+        if _complete(os.path.join(REMUX_DIR, full)):
+            _stop_all()
+            _touch(os.path.join(REMUX_DIR, full))
+            return jsonify({"mode": "hls", "url": f"/vod/{full}/index.m3u8", "offset": 0,
+                            "seek": start, "duration": m.get("dur", 0), "hint": hint})
     key, d = _remux(kind, vid, start, url, m)
     if not _wait_ready(key, d):
         try:
