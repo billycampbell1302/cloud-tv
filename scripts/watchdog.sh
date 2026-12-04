@@ -13,6 +13,7 @@ for i in 1 2 3; do
   code=$(check)
   if [ "$code" = "200" ]; then
     log "portal ok"
+    ./scripts/probe-off.sh >> "$LOGF" 2>&1
     exit 0
   fi
   sleep 15

@@ -23,6 +23,8 @@ LOG(){ echo "[$(date '+%F %T')] $*"; }
 A(){ adb -s localhost:5555 "$@"; }
 
 LOG "self-heal starting (mode=$MODE)"
+touch /tmp/cloud-tv-recapture.lock          # tells probe-off.sh to leave the probe alone
+trap 'rm -f /tmp/cloud-tv-recapture.lock' EXIT
 
 # 1) bring up the probe --------------------------------------------------------
 LOG "starting Android probe (redroid + ws-scrcpy)"

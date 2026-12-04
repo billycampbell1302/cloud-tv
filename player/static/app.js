@@ -849,7 +849,7 @@ async function startPlaying(m, pos) {
     }
   } catch (e) {
     if (S.playing !== m) return;
-    playerError("This won’t play right now", "Your TV service didn’t send this title. Try again in a minute, or pick something else.");
+    failover();
   }
 }
 
@@ -968,21 +968,33 @@ function switchSource(i, auto) {
   if (auto) toast("Trying another version of " + m.name);
   load(`/play/${m.sources[i].id}.m3u8`, true);
 }
+/* The plan plays one thing at a time. When the provider turns a stream away
+   because it is still counting the last thing watched (or another device),
+   wait for the slot to free and retry, instead of blaming a working channel. */
+const WAIT_MS = 60000;
+async function account() { try { return await getJSON("/api/account?fresh=1"); } catch (e) { return {}; } }
+const slotFull = (a) => !!a.max && a.active >= a.max;
+
 async function failover(why) {
   const m = S.playing;
   if (!m) return;
   clearTimeout(stallTimer);
+  const acct = await account();
+  if (S.playing !== m) return;
+  const waits = m.kind === "live" || m.kind === "movie" || m.kind === "series";
+  if (waits && slotFull(acct) && acct.refused) {
+    if (!m.waitUntil) m.waitUntil = Date.now() + WAIT_MS;
+    if (Date.now() < m.waitUntil) return waitForSlot(m, acct);
+    return planBusy(m, acct);
+  }
   if (m.kind === "live") {
     if (!m.dead.includes(m.src)) m.dead.push(m.src);
     const n = nextSource(m);
     if (n >= 0) return switchSource(n, true);
   }
   // nothing left to try: say why, plainly
-  let acct = {};
-  try { acct = await getJSON("/api/account"); } catch (e) {}
-  if (S.playing !== m) return;
-  if (acct.max && acct.active >= acct.max) {
-    playerError("Your TV service is busy", `Your plan plays ${acct.max === 1 ? "one thing" : acct.max + " things"} at a time. If someone is watching on another device, stop it there and try again.`);
+  if (slotFull(acct) && !acct.mine) {
+    return planBusy(m, acct);
   } else if (m.kind === "catchup") {
     playerError("This programme isn’t available to catch up", "Try another programme, or go back to live.");
   } else if (m.kind === "live") {
@@ -992,9 +1004,46 @@ async function failover(why) {
   }
 }
 
+function retryPlaying(m) {
+  if (S.playing !== m) return;
+  $("#playerError").hidden = true;
+  if (m.kind === "live") load(`/play/${m.sources[m.src].id}.m3u8`, true);
+  else startPlaying(m, S.resume);
+}
+
+function waitForSlot(m, acct) {
+  teardown(false);                       // stop knocking while we wait
+  const box = $("#playerError");
+  const ours = acct.mine;
+  box.innerHTML = `<div class="wait-ring" aria-hidden="true"></div>
+    <strong>${ours ? "Switching over" : "Waiting for your plan to free up"}</strong>
+    <p>${ours ? "Your TV service is still letting go of what you were just watching. This usually takes a few seconds, and up to a minute."
+              : "Your TV service says your plan is already in use. If something else is playing, stop it and this will start by itself."}</p>
+    <div class="row"><button class="btn-primary" data-e="back"><span>Back</span></button></div>`;
+  box.hidden = false; $("#spinner").hidden = true;
+  $('[data-e="back"]', box).onclick = () => history.back();
+  const began = Date.now();
+  const tick = async () => {
+    if (S.playing !== m) return;
+    const a = await account();
+    if (S.playing !== m) return;
+    if (!slotFull(a) || Date.now() - began > 14000 || Date.now() > m.waitUntil) return retryPlaying(m);
+    S.waitTimer = setTimeout(tick, 4000);
+  };
+  S.waitTimer = setTimeout(tick, 3000);
+}
+
+function planBusy(m, acct) {
+  const one = !acct.max || acct.max === 1;
+  playerError("Your plan is in use somewhere else",
+    `Your TV service plays ${one ? "one thing" : acct.max + " things"} at a time and says it’s busy. A Fire Stick or TV app left on a channel counts, even with the TV switched off. Stop it there, then try again.`,
+    () => { m.waitUntil = 0; retryPlaying(m); });
+}
+
 function teardown(save = true) {
   clearInterval(saveTimer);
   clearTimeout(stallTimer);
+  clearTimeout(S.waitTimer);
   if (save) saveProgress();
   if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
   const v = $("#video");
@@ -1012,15 +1061,17 @@ function saveProgress() {
   S.prog[key] = { ...(S.prog[key] || {}), ...body, done: pos / dur > 0.93 };
   post("/api/progress", body);
 }
-function playerError(title, body) {
+function playerError(title, body, retry) {
   clearTimeout(stallTimer);
+  clearTimeout(S.waitTimer);
   const box = $("#playerError");
   const live = S.playing && S.playing.kind === "live";
   box.innerHTML = `<strong>${esc(title)}</strong><p>${esc(body)}</p><div class="row">
-    ${live ? '<button class="btn-ghost" data-e="next">Next channel</button>' : ""}
+    ${retry ? '<button class="btn-ghost" data-e="retry">Try again</button>' : live ? '<button class="btn-ghost" data-e="next">Next channel</button>' : ""}
     <button class="btn-primary" data-e="back"><span>Back</span></button></div>`;
   box.hidden = false; $("#spinner").hidden = true;
   $('[data-e="back"]', box).onclick = () => history.back();
+  const r = $('[data-e="retry"]', box); if (r) r.onclick = retry;
   const n = $('[data-e="next"]', box); if (n) n.onclick = () => zap(1);
 }
 function closePlayer() {
@@ -1040,7 +1091,7 @@ function closePlayer() {
   else if (S.live) renderLive();   // stars / favourites may have changed
 }
 const vid = $("#video");
-vid.addEventListener("playing", () => { $("#spinner").hidden = true; clearTimeout(stallTimer); });
+vid.addEventListener("playing", () => { $("#spinner").hidden = true; clearTimeout(stallTimer); if (S.playing) S.playing.waitUntil = 0; });
 vid.addEventListener("waiting", () => { $("#spinner").hidden = false; });
 vid.addEventListener("pause", saveProgress);
 vid.addEventListener("ended", () => {

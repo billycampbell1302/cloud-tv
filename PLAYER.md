@@ -67,6 +67,13 @@ On iPhone/iPad: Share → **Add to Home Screen** for the app feel.
 - Sign-in and PINs lock for 15 minutes after 5 wrong tries.
 - Renewal reminder in the app 3 weeks before the subscription ends.
 - New Surfshark key: `./scripts/14-vpn-key.sh`
+- The Android probe is switched off whenever a re-capture isn't running, so its
+  TV apps can never sit on the plan's one stream in the background.
+- **One stream at a time:** when the provider says the plan is in use, the app
+  waits up to a minute for it to free up (changing channel often needs a few
+  seconds while the provider lets go of the last one) and starts by itself.
+  It only blames a channel when the provider sends nothing; it only says the plan
+  is in use elsewhere when the provider actually turns the stream away.
 
 ## Curation (tune to taste)
 

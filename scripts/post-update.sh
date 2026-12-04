@@ -62,4 +62,7 @@ fi
 for t in cloud-tv-backup.timer cloud-tv-vpn.timer; do
   systemctl is-enabled --quiet "$t" 2>/dev/null || sudo systemctl enable --now "$t" >/dev/null 2>&1
 done
+
+# --- the Android probe must never sit on the plan's one stream ---------------
+./scripts/probe-off.sh
 exit 0

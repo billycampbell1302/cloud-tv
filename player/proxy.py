@@ -529,10 +529,19 @@ import logging, subprocess, shutil, signal
 log = logging.getLogger("cloudtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-_activity = {"t": 0.0}
+_activity = {"t": 0.0, "fed": 0.0, "refused": 0.0}
 
 def _active():
     _activity["t"] = time.time()
+
+def _fed():
+    """The provider just sent us picture: this box is the one using the plan."""
+    _activity["fed"] = time.time()
+
+def _refused(code):
+    """The provider turned a stream request away (not 'not found')."""
+    if code and code != 404:
+        _activity["refused"] = time.time()
 
 @app.route("/busy")
 def busy():
@@ -572,6 +581,7 @@ def _manifest(url):
     except Exception:
         raise Upstream(0, "unreachable")
     if r.status_code != 200:
+        _refused(r.status_code)
         raise Upstream(r.status_code, "refused")
     txt = r.text
     # some dead channels answer 200 with "Cannot read /home/.../123_.m3u8"
@@ -620,12 +630,15 @@ def seg():
         return Response(b"", status=502, headers={"X-Reason": "unreachable"})
     if up.status_code >= 400:
         up.close()
+        _refused(up.status_code)
         return Response(b"", status=502, headers={"X-Reason": "refused", "X-Upstream": str(up.status_code)})
     ct = up.headers.get("Content-Type", "video/mp2t")
     def gen():
         try:
             for c in up.iter_content(65536):
-                if c: yield c
+                if c:
+                    _fed()
+                    yield c
         finally:
             up.close()
     return Response(gen(), mimetype=ct,
@@ -634,6 +647,10 @@ def seg():
 # ---- account: how many streams the plan allows / has in use ------------------
 @app.route("/api/account")
 def api_account():
+    """How many streams the plan allows and has open, plus what this box knows:
+    mine    - this box had picture flowing in the last 75 s (so a 'full' plan is
+              most likely our own previous channel still being let go)
+    refused - the provider turned a request away in the last 25 s"""
     def b():
         r = S.get(f"{PORTAL}/player_api.php", params={"username": USER, "password": PASS}, timeout=15)
         ui = (r.json() or {}).get("user_info", {})
@@ -641,9 +658,14 @@ def api_account():
         return {"max": num(ui.get("max_connections")), "active": num(ui.get("active_cons")),
                 "status": ui.get("status"), "exp": ui.get("exp_date")}
     try:
-        return jsonify(_cached("account", 15, b))
+        d = dict(b() if request.args.get("fresh") else _cached("account", 15, b))
     except Exception:
-        return jsonify({})
+        d = {}
+    now = time.time()
+    running = any(j["proc"].poll() is None for j in _jobs.values())
+    d["mine"] = running or now - _activity["fed"] < 75
+    d["refused"] = now - _activity["refused"] < 25
+    return jsonify(d)
 
 # ---- films & episodes ---------------------------------------------------------
 # Browsers (iPad especially) can't play .mkv/.avi, and Chrome/Tesla can't play
@@ -694,6 +716,10 @@ def _probe(url):
         out = subprocess.run(["ffprobe", "-v", "error", "-user_agent", UA,
                               "-show_entries", "format=duration:stream=index,codec_type,codec_name:stream_tags=language,title",
                               "-of", "json", url], capture_output=True, timeout=30)
+        err = (out.stderr or b"").decode("utf-8", "replace")
+        m = re.search(r"Server returned (\d{3})|HTTP error (\d{3})", err)
+        if m:
+            _refused(int(m.group(1) or m.group(2)))
         j = json.loads(out.stdout or b"{}")
     except Exception:
         return {"v": "", "a": "", "dur": 0.0}
@@ -1009,6 +1035,7 @@ def _range_proxy(url, what):
     if up.status_code >= 400:
         up.close()
         log.warning("direct %s refused (%s)", what, up.status_code)
+        _refused(up.status_code)
         return Response(b"", status=502, headers={"X-Reason": "refused", "X-Upstream": str(up.status_code)})
     ct = up.headers.get("Content-Type", "video/mp4")
     if ct.startswith("text/") or ct == "application/octet-stream":
@@ -1020,7 +1047,9 @@ def _range_proxy(url, what):
     def gen():
         try:
             for c in up.iter_content(131072):
-                if c: yield c
+                if c:
+                    _fed()
+                    yield c
         finally:
             up.close()
     return Response(gen(), status=up.status_code, mimetype=ct, headers=hdrs)
