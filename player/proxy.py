@@ -49,7 +49,9 @@ app = Flask(__name__, static_folder=None)
 UI_PASS = os.environ.get("UI_PASS", "")
 app.secret_key = os.environ.get("UI_SECRET") or "dev-insecure-" + secrets.token_hex(8)
 app.permanent_session_lifetime = timedelta(days=365)
-_OPEN = {"/login", "/healthz", "/livecheck", "/style.css", "/manifest.json"}
+# /sw.js must stay reachable while signed out, or a device stuck on an old
+# cached copy of the app could never fetch the update that frees it.
+_OPEN = {"/login", "/healthz", "/livecheck", "/style.css", "/manifest.json", "/sw.js"}
 
 @app.before_request
 def _auth_gate():
@@ -62,7 +64,11 @@ def _auth_gate():
         return
     if p == "/":
         return redirect("/login")
-    return ("auth required", 401)
+    # Signed-out API call: most likely an old cached copy of the app. Tell the
+    # browser to drop its cached files and service worker so the next launch
+    # loads the current app (and its sign-in page) from the box.
+    return Response('{"error": "Please sign in again."}', status=401, mimetype="application/json",
+                    headers={"Clear-Site-Data": '"cache", "storage"', "Cache-Control": "no-store"})
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -896,6 +902,13 @@ def api_reco():
 @app.route("/")
 def index():
     return send_from_directory(STATIC_DIR, "index.html")
+
+@app.route("/sw.js")
+def service_worker():
+    r = send_from_directory(STATIC_DIR, "sw.js", mimetype="text/javascript")
+    r.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    r.headers["Service-Worker-Allowed"] = "/"
+    return r
 
 @app.route("/<path:fname>")
 def static_files(fname):
