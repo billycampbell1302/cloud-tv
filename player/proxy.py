@@ -35,7 +35,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 from flask import (Flask, Response, request, jsonify, send_from_directory,
-                   abort, session, redirect)
+                   send_file, abort, session, redirect)
 
 PORTAL = os.environ.get("IPTV_PORTAL", "").rstrip("/")
 USER = os.environ.get("IPTV_USER", "")
@@ -56,7 +56,7 @@ def _auth_gate():
     if not UI_PASS:
         return  # auth disabled (e.g. behind Caddy basic auth)
     p = request.path
-    if p in _OPEN or p.startswith("/icon"):
+    if p in _OPEN or p.startswith("/icon") or p.startswith("/fonts/"):
         return
     if session.get("ok"):
         return
@@ -66,10 +66,12 @@ def _auth_gate():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    if request.method == "POST" and request.form.get("password", "") == UI_PASS:
-        session.permanent = True
-        session["ok"] = True
-        return redirect("/")
+    if request.method == "POST":
+        if UI_PASS and secrets.compare_digest(request.form.get("password", ""), UI_PASS):
+            session.permanent = True
+            session["ok"] = True
+            return redirect("/")
+        return redirect("/login?e=1")
     return send_from_directory(STATIC_DIR, "login.html")
 
 @app.route("/logout")
@@ -315,7 +317,7 @@ def _rails_from(items, extra_family=True):
     for label, pat in GENRES:
         rx = re.compile(pat, re.I)
         g = [x for x in items if rx.search(x.get("cat", ""))]
-        if len(g) >= 6:
+        if len(g) >= 4:
             rails.append({"title": label, "items": _recent_sort(g)[:24]})
     return [r for r in rails if r["items"]]
 
@@ -444,7 +446,17 @@ def api_series_info():
                            "title": ep.get("title") or f"Episode {ep.get('episode_num')}",
                            "ext": ext, "num": ep.get("episode_num")})
         seasons.append({"season": snum, "episodes": season})
-    return jsonify({"info": info.get("info", {}), "seasons": seasons})
+    raw = info.get("info", {}) or {}
+    bd = raw.get("backdrop_path") or []
+    if isinstance(bd, str):
+        bd = [bd]
+    meta = {"name": raw.get("name", ""),
+            "plot": (raw.get("plot") or "").strip(),
+            "genre": raw.get("genre", ""),
+            "year": str(raw.get("releaseDate") or raw.get("release_date") or "")[:4],
+            "cast": raw.get("cast", ""), "rating": raw.get("rating", ""),
+            "cover": raw.get("cover", ""), "backdrop": bd[0] if bd else ""}
+    return jsonify({"info": raw, "meta": meta, "seasons": seasons})
 
 # ---- LIVE playback (HLS, rewritten) -----------------------------------------
 def _rewrite(text, base):
@@ -551,15 +563,127 @@ def episode(eid):
     url = f"{PORTAL}/series/{quote(USER, safe='')}/{quote(PASS, safe='')}/{eid}.{ext}"
     return _range_proxy(url)
 
+# ---- image proxy: resize + cache on the box, fetched through the VPN --------
+# Fixes http logos breaking on the https page, keeps image requests off your
+# home IP, and shrinks posters to the size actually shown (much faster).
+import io
+import base64
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
+try:
+    from PIL import Image, ImageOps
+    HAVE_PIL = True
+except Exception:
+    HAVE_PIL = False
+
+IMG_DIR = os.path.join(os.environ.get("DATA_DIR", "/data"), "imgcache")
+IMG_MAX_BYTES = 8 * 1024 * 1024
+
+@app.route("/img")
+def img():
+    u = request.args.get("u", "")
+    if not u.startswith(("http://", "https://")):
+        abort(400)
+    try:
+        w = max(40, min(1280, int(request.args.get("w", "300"))))
+    except ValueError:
+        w = 300
+    key = hashlib.sha1(f"{u}|{w}".encode()).hexdigest()
+    path = os.path.join(IMG_DIR, key[:2], key + ".webp")
+    if os.path.exists(path):
+        return send_file(path, mimetype="image/webp", max_age=30 * 86400)
+    try:
+        r = S.get(u, timeout=15, stream=True)
+        r.raise_for_status()
+        raw = r.raw.read(IMG_MAX_BYTES + 1, decode_content=True)
+        r.close()
+    except Exception:
+        abort(404)
+    if len(raw) > IMG_MAX_BYTES:
+        abort(413)
+    if HAVE_PIL:
+        try:
+            im = Image.open(io.BytesIO(raw))
+            im = ImageOps.exif_transpose(im)
+            if im.mode not in ("RGB", "RGBA"):
+                im = im.convert("RGBA" if "A" in im.getbands() or im.mode == "P" else "RGB")
+            im.thumbnail((w, w * 3))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            im.save(tmp, "WEBP", quality=82, method=4)
+            os.replace(tmp, path)
+            return send_file(path, mimetype="image/webp", max_age=30 * 86400)
+        except Exception:
+            pass
+    return Response(raw, mimetype=r.headers.get("Content-Type", "image/jpeg"),
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+# ---- movie details (plot, year, runtime, cast, backdrop) ---------------------
+@app.route("/api/vod_info")
+def api_vod_info():
+    vid = request.args.get("id", "")
+    if not vid.isdigit():
+        abort(400)
+    def b():
+        d = _api("get_vod_info", vod_id=vid) or {}
+        info = d.get("info") or {}
+        md = d.get("movie_data") or {}
+        if md.get("container_extension"):
+            VOD_EXT[vid] = md["container_extension"]
+        bd = info.get("backdrop_path") or []
+        if isinstance(bd, str):
+            bd = [bd]
+        rel = info.get("releasedate") or info.get("release_date") or ""
+        return {"id": int(vid), "name": md.get("name") or info.get("name", ""),
+                "plot": (info.get("plot") or info.get("description") or "").strip(),
+                "genre": info.get("genre", ""), "year": str(rel)[:4],
+                "duration": info.get("duration", ""), "rating": info.get("rating", ""),
+                "cast": info.get("cast") or info.get("actors") or "",
+                "director": info.get("director", ""),
+                "cover": info.get("movie_image") or info.get("cover_big") or "",
+                "backdrop": bd[0] if bd else ""}
+    try:
+        return jsonify(_cached(f"vodinfo:{vid}", 86400, b))
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
+
+# ---- live guide: now / next for the channels on screen ----------------------
+_EPG_POOL = ThreadPoolExecutor(max_workers=8)
+
+def _b64(s):
+    try:
+        return base64.b64decode(s).decode("utf-8", "replace")
+    except Exception:
+        return s or ""
+
+def _epg_one(sid):
+    def b():
+        d = _api("get_short_epg", stream_id=sid, limit=2) or {}
+        out = []
+        for e in (d.get("epg_listings") or [])[:2]:
+            out.append({"title": _b64(e.get("title", "")).strip(),
+                        "start": int(e.get("start_timestamp") or 0),
+                        "end": int(e.get("stop_timestamp") or e.get("end_timestamp") or 0)})
+        return out
+    try:
+        return _cached(f"epg:{sid}", 600, b)
+    except Exception:
+        return []
+
+@app.route("/api/epg")
+def api_epg():
+    ids = [i for i in request.args.get("ids", "").split(",") if i.isdigit()][:40]
+    return jsonify(dict(zip(ids, _EPG_POOL.map(_epg_one, ids))))
+
 # ---- profiles (Netflix-style: 2 adults + 2 kids) ---------------------------
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 _io_lock = threading.Lock()
 PROFILES_PATH = os.path.join(DATA_DIR, "profiles.json")
 DEFAULT_PROFILES = [
-    {"id": "a1", "name": "Adult 1", "kind": "adult", "color": "#4f8cff"},
-    {"id": "a2", "name": "Adult 2", "kind": "adult", "color": "#2bd4a7"},
-    {"id": "k1", "name": "Kid 1",   "kind": "kids",  "color": "#ffb039"},
-    {"id": "k2", "name": "Kid 2",   "kind": "kids",  "color": "#ff6b9d"},
+    {"id": "a1", "name": "Adult 1", "kind": "adult", "color": "#8FA8FF"},
+    {"id": "a2", "name": "Adult 2", "kind": "adult", "color": "#6FD3B8"},
+    {"id": "k1", "name": "Kid 1",   "kind": "kids",  "color": "#FF9F7A"},
+    {"id": "k2", "name": "Kid 2",   "kind": "kids",  "color": "#D3A4F0"},
 ]
 
 def _profiles():

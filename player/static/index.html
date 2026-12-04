@@ -1,77 +1,119 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en-GB">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Cloud TV">
-<meta name="theme-color" content="#0b0d12">
+<meta name="theme-color" content="#0A0E1A">
 <link rel="manifest" href="/manifest.json">
 <link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="preload" href="/fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/fraunces.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/style.css">
 <title>Cloud TV</title>
 </head>
 <body>
 <div id="app">
-  <!-- ===== BROWSE ===== -->
-  <section id="browse">
-    <header id="topbar">
-      <div class="brand">Cloud&nbsp;TV</div>
-      <nav id="tabs">
-        <button class="tab active" data-tab="live">Live</button>
-        <button class="tab" data-tab="movies">Movies</button>
-        <button class="tab" data-tab="shows">Shows</button>
-      </nav>
-      <div class="spacer"></div>
-      <div class="searchbox">
-        <input id="search" type="search" placeholder="Search…" autocomplete="off">
+
+  <header id="topbar">
+    <div class="wordmark" aria-label="Cloud TV">
+      <svg class="mark" viewBox="0 0 28 22" aria-hidden="true"><rect x="1" y="1" width="26" height="17" rx="4.5"/><path d="M9 21h10"/></svg>
+      <span>Cloud TV</span>
+    </div>
+    <nav id="tabs" aria-label="Sections">
+      <button class="tab" data-tab="live">Live</button>
+      <button class="tab" data-tab="movies">Movies</button>
+      <button class="tab" data-tab="shows">Shows</button>
+      <span class="tab-ink" aria-hidden="true"></span>
+    </nav>
+    <div class="top-right">
+      <label class="search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="search" type="search" placeholder="Search channels" autocomplete="off" aria-label="Search">
+      </label>
+      <button id="teslaBtn" class="icon-btn" aria-label="Tesla mode" aria-pressed="false" title="Tesla mode">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 16.5H3v-3.4l1.7-1 2-3.6A2 2 0 0 1 8.5 7.4h6.3a2 2 0 0 1 1.5.7l2.9 3.4 2 .6v4.4h-1.5"/><path d="M9.4 16.5h5.2"/><circle cx="7" cy="16.5" r="2.1"/><circle cx="17" cy="16.5" r="2.1"/></svg>
+      </button>
+      <button id="profileBtn" class="avatar" aria-label="Switch profile"></button>
+    </div>
+  </header>
+
+  <main id="main">
+    <section id="liveView" class="live-view" hidden>
+      <aside id="genreRail" class="genre-rail" aria-label="Channel groups"></aside>
+      <div id="guide" class="guide"></div>
+    </section>
+
+    <section id="vodView" class="vod-view" hidden>
+      <div id="hero" class="hero"></div>
+      <div id="rails" class="rails"></div>
+      <div id="results" class="results" hidden></div>
+    </section>
+
+    <div id="status" class="status" hidden></div>
+  </main>
+
+  <!-- details sheet -->
+  <div id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" hidden>
+    <div class="sheet-scrim" data-close></div>
+    <article class="sheet-card">
+      <div class="sheet-art">
+        <img id="sheetAmbient" class="sheet-ambient" alt="">
+        <img id="sheetBackdrop" class="sheet-backdrop" alt="">
       </div>
-      <button id="profileBtn" class="avatar" title="Switch profile"></button>
-      <button id="teslaBtn" class="iconbtn" title="Tesla mode">🚗</button>
-      <button id="refreshBtn" class="iconbtn" title="Refresh">⟳</button>
-    </header>
-    <div id="chips" class="chips"></div>
-    <main id="browseBody" class="browse-body">
-      <div id="status" class="status">Loading…</div>
-    </main>
-  </section>
-
-  <!-- ===== PLAYER ===== -->
-  <section id="player" class="player-view">
-    <div class="player-bar">
-      <button id="backBtn" class="iconbtn">←</button>
-      <div id="nowName" class="now"></div>
-    </div>
-    <div id="playerWrap">
-      <video id="video" playsinline webkit-playsinline controls></video>
-      <div id="spinner" class="spinner hidden"></div>
-    </div>
-  </section>
-
-  <!-- ===== who's watching ===== -->
-  <div id="profilePicker" class="picker">
-    <div class="picker-inner">
-      <div class="picker-title">Who's watching?</div>
-      <div id="profileGrid" class="profile-grid"></div>
-      <button id="editProfiles" class="picker-edit">✎ Edit names</button>
-    </div>
+      <button class="sheet-close icon-btn" data-close aria-label="Close">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+      <div class="sheet-body">
+        <h2 id="sheetTitle"></h2>
+        <div id="sheetMeta" class="meta"></div>
+        <div class="sheet-actions">
+          <button id="sheetPlay" class="btn-primary"></button>
+        </div>
+        <p id="sheetPlot" class="plot"></p>
+        <p id="sheetCast" class="cast"></p>
+        <div id="sheetSeasons" class="season-tabs"></div>
+        <ol id="sheetEpisodes" class="episodes"></ol>
+      </div>
+    </article>
   </div>
 
-  <!-- ===== series detail ===== -->
-  <div id="seriesModal" class="modal">
-    <div class="modal-card">
-      <div class="modal-head">
-        <div id="seriesTitle" class="modal-title"></div>
-        <button id="seriesClose" class="iconbtn">✕</button>
+  <!-- player -->
+  <section id="player" class="player" aria-label="Player" hidden>
+    <video id="video" playsinline webkit-playsinline controls preload="auto"></video>
+    <div class="player-chrome">
+      <button id="backBtn" class="icon-btn glass" aria-label="Back">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+      </button>
+      <div class="player-title">
+        <div id="nowName"></div>
+        <div id="nowSub"></div>
       </div>
-      <div id="seasonTabs" class="seasontabs"></div>
-      <div id="episodes" class="episodes"></div>
+      <div class="live-ctrls">
+        <button id="chUp" class="icon-btn glass" aria-label="Previous channel"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+        <button id="chDown" class="icon-btn glass" aria-label="Next channel"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+        <button id="guideBtn" class="pill glass">Guide</button>
+      </div>
+    </div>
+    <aside id="miniGuide" class="mini-guide" aria-label="Channel guide"></aside>
+    <div id="spinner" class="spinner" hidden></div>
+    <div id="playerError" class="player-error" hidden></div>
+  </section>
+
+  <!-- who's watching -->
+  <div id="picker" class="picker" hidden>
+    <div class="picker-inner">
+      <h1>Who’s watching?</h1>
+      <div id="profileGrid" class="profile-grid"></div>
+      <button id="editProfiles" class="text-btn">Edit names</button>
     </div>
   </div>
 </div>
 
-<script src="/hls.min.js"></script>
-<script src="/app.js"></script>
+<script src="/hls.min.js" defer></script>
+<script src="/app.js" defer></script>
 </body>
 </html>

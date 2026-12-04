@@ -1,7 +1,7 @@
 // Service worker: makes the app installable to the home screen.
 // NETWORK-FIRST so updates appear immediately; the cache is only an offline
 // fallback for the app shell. Live data and streams are never touched.
-const SHELL = "cloudtv-shell-v2";
+const SHELL = "cloudtv-shell-v3";
 
 self.addEventListener("install", () => self.skipWaiting());
 

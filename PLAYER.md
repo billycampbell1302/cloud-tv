@@ -9,8 +9,22 @@ household, served over your HTTPS link for Tesla + iPad, streamed natively
 ```bash
 cd ~/cloud-tv && git pull
 ./scripts/09-player.sh      # auto-fills your login from the last capture; asks once for the Surfshark key
+./scripts/13-login.sh       # sign in once per device (replaces the every-visit password prompt)
 ./scripts/12-watchdog.sh    # turns on automatic portal self-healing (checks every 20 min)
 ```
+
+## What's in the app
+
+- **Who's watching?** 2 adult + 2 kids profiles (tap *Edit names*). Kids profiles only
+  ever see kids channels, films and shows. Each profile has its own history.
+- **Live** — Sky-style guide: genres, channel numbers, logos, *now on* with progress,
+  and what's next. In the player: channel up/down (or arrow keys) and a pull-out guide.
+- **Movies / Shows** — a featured hero, then rails: Continue watching, Recommended
+  for you, Because you watched…, New, Family, and genres (incl. Classics).
+- Tap anything for details (plot, year, runtime, cast). Series remember your episode
+  and roll on to the next one automatically. Watched titles get a tick.
+- **Tesla mode** — the car button in the top bar: bigger type and touch targets.
+- Images are resized and cached on the box (fast, and fetched through the VPN).
 
 Then open your link (same as before):  **https://<your-ip>-sslip.io**
 On iPhone/iPad: Share → **Add to Home Screen** for the app feel.
