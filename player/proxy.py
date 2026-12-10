@@ -530,7 +530,7 @@ log = logging.getLogger("cloudtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # Shown on the Status page so problems can be read without a terminal.
-BUILD = "2026-12-10d"
+BUILD = "2026-12-10e"
 STARTED = time.time()
 from collections import deque
 _problems = deque(maxlen=40)
@@ -976,7 +976,7 @@ def _remux(kind, vid, start, url, m):
                 "-hls_flags", "independent_segments+temp_file", idx]
         errlog = open(os.path.join(d, "ffmpeg.log"), "wb")
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errlog, start_new_session=True)
-        _jobs[key] = {"proc": proc, "dir": d, "last": time.time(), "dev": _device()}
+        _jobs[key] = {"proc": proc, "dir": d, "last": time.time(), "dev": _device(), "t0": time.time()}
         expect = 0.0 if kind == "ts" else max(0.0, float(m.get("dur") or 0) - start)
         threading.Thread(target=_finish, args=(key, d, proc, expect), daemon=True).start()
         log.info("remux start %s (video %s, audio %s track %s of %s, from %ss)", key, m.get("v") or "?", m.get("a") or "?", m.get("aidx"), m.get("langs"), int(start))
@@ -1007,11 +1007,14 @@ def _finish(key, d, proc, expect):
     log.info("remux %s ended rc=%s with %.0fs of %.0fs%s", key, rc, got, expect, "" if ok else " (cut short)")
 
 def _wait_ready(key, d, timeout=30):
+    """Ready once there's a little picture in hand (2 segments, ~12 s), so a
+    slow TV service doesn't make playback stop again straight away."""
     idx = os.path.join(d, "index.m3u8")
     t0 = time.time()
     while time.time() - t0 < timeout:
         try:
-            if "#EXTINF" in open(idx).read():
+            n = open(idx).read().count("#EXTINF")
+            if n >= 2 or (n >= 1 and time.time() - t0 > 12):
                 return True
         except Exception:
             pass
@@ -1023,6 +1026,21 @@ def _wait_ready(key, d, timeout=30):
                 return False
         time.sleep(0.4)
     return False
+
+@app.route("/api/vodstate")
+def api_vodstate():
+    """How far the box has got preparing a film, and how fast (seconds of
+    picture per second). The app uses this to wait sensibly instead of
+    restarting a film that is still coming in."""
+    key = request.args.get("key", "")
+    if not _KEY_RE.match(key):
+        return jsonify({}), 400
+    d = os.path.join(REMUX_DIR, key)
+    j = _jobs.get(key)
+    running = bool(j) and j["proc"].poll() is None
+    made = _made(d)
+    rate = made / max(1.0, time.time() - j["t0"]) if j and j.get("t0") else 0
+    return jsonify({"running": running, "done": _complete(d), "made": round(made, 1), "rate": round(rate, 2)})
 
 @app.route("/api/vodplay")
 def api_vodplay():

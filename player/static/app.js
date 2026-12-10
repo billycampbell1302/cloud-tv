@@ -821,7 +821,7 @@ async function startPlaying(m, pos) {
   const P = $("#player");
   const wasOpen = !P.hidden;
   if (wasOpen) saveProgress();
-  S.playing = m; S.resume = pos || 0; S.offset = 0; S.total = 0;
+  S.playing = m; S.resume = pos || 0; S.offset = 0; S.total = 0; S.vodKey = "";
   setChrome(m);
   $("#playerError").hidden = true;
   $$(".ch.playing").forEach((e) => e.classList.remove("playing"));
@@ -847,6 +847,7 @@ async function startPlaying(m, pos) {
         return playerError("This picture can’t show in this browser", "This title uses HEVC video, which this browser can’t decode. It plays on the iPad.");
       }
       S.offset = r.offset || 0;
+      S.vodKey = ((r.url || "").match(/\/vod\/([^/]+)\//) || [])[1] || "";
       S.resume = r.seek || 0;
       load(r.url, true, true);
     } else {
@@ -871,7 +872,7 @@ function load(url, isHls, isVodHls) {
   if (isHls && (NATIVE_HLS || !(window.Hls && Hls.isSupported())) && v.canPlayType("application/vnd.apple.mpegurl")) {
     v.src = url; v.addEventListener("loadedmetadata", onMeta, { once: true });      // Safari/iPad: native HLS
   } else if (isHls && window.Hls && Hls.isSupported()) {
-    hls = new Hls({ maxBufferLength: 30, backBufferLength: 30, startPosition: isVodHls ? (S.resume || 0) : -1,
+    hls = new Hls({ maxBufferLength: isVodHls ? 120 : 30, maxMaxBufferLength: isVodHls ? 600 : 60, backBufferLength: 30, startPosition: isVodHls ? (S.resume || 0) : -1,
                     manifestLoadingMaxRetry: 1, levelLoadingMaxRetry: 3, fragLoadingMaxRetry: 4 });
     hls.on(Hls.Events.BUFFER_CODECS, (e, d) => {
       const vc = d.video && (d.video.codec || "");
@@ -1129,14 +1130,47 @@ vid.addEventListener("waiting", () => {
   $("#spinner").hidden = false;
   const m = S.playing;
   clearTimeout(S.midStall);
+  if (!m || vid.currentTime <= 2) return;
+  if (S.vodKey && (m.kind === "movie" || m.kind === "series")) return catchUpWait(m, S.vodKey);
   // frozen part-way through for 20 s: reconnect
-  if (m && vid.currentTime > 2) {
-    S.midStall = setTimeout(() => { if (S.playing === m && vid.readyState < 3) failover(); }, 20000);
-    // Safari plays without hls.js: a quick check tells us if it was stopped on purpose
-    setTimeout(async () => { if (S.playing === m && vid.readyState < 3 && (await account()).stopped) failover(); }, 3000);
-  }
+  S.midStall = setTimeout(() => { if (S.playing === m && vid.readyState < 3) failover(); }, 20000);
+  // Safari plays without hls.js: a quick check tells us if it was stopped on purpose
+  if (!hls) setTimeout(async () => {
+    if (S.playing !== m || vid.readyState >= 3) return;
+    try { if ((await getJSON("/api/account")).stopped) failover(); } catch (e) {}
+  }, 3000);
 });
-vid.addEventListener("pause", saveProgress);
+
+/* A film is prepared on the box as it plays. If playback catches up with the
+   preparation (a slow TV service), restarting would only make it slower: wait
+   until ~40 s more is ready, then carry on in one go instead of stop-start.
+   Only if the preparation has actually died do we reconnect. */
+async function catchUpWait(m, key) {
+  const v = $("#video");
+  let told = false;
+  const check = async () => {
+    if (S.playing !== m || S.vodKey !== key) return;
+    if (v.readyState >= 3 && !v.paused) return;               // already moving again
+    if (v.paused && !m.autoPaused) return;                    // you paused it yourself
+    let st = {};
+    try { st = await getJSON(`/api/vodstate?key=${encodeURIComponent(key)}`); } catch (e) {}
+    if (S.playing !== m || S.vodKey !== key) return;
+    const ahead = (st.made || 0) - v.currentTime;
+    if (st.done || ahead >= 40 || (!st.running && ahead > 3)) {
+      if (v.paused) { m.autoPaused = false; v.play().catch(() => {}); }
+      return;
+    }
+    if (!st.running) return failover();                       // preparation died: reconnect
+    if (!told && st.rate && st.rate < 1.05) {
+      told = true;
+      toast("Your TV service is sending this slowly. Pausing to load a bigger chunk.");
+    }
+    if (!v.paused && ahead < 10) { m.autoPaused = true; v.pause(); }
+    S.midStall = setTimeout(check, 3000);
+  };
+  S.midStall = setTimeout(check, 2500);
+}
+
 vid.addEventListener("ended", () => {
   const m = S.playing;
   // stopped well before the real end: the copy was cut short, so carry on
