@@ -26,6 +26,9 @@
   .st-speed{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
   .st-speed p{margin:0;color:var(--fog)}
   .st-big{font:600 26px/1 var(--serif);color:var(--mist)}
+  .st-stop{display:flex;align-items:center;gap:14px;padding:12px 0 6px;border-top:1px solid var(--line)}
+  .st-stop p{margin:0;color:var(--fog);font-size:13.5px;line-height:1.45}
+  .st-stop .btn-ghost{flex:none}
   .st-update{margin-top:12px;padding:14px 16px;border-radius:14px;background:rgba(244,184,96,.08);box-shadow:0 0 0 1px rgba(244,184,96,.25)}
   .st-update p{margin:0 0 12px;color:var(--mist);font-size:14.5px;line-height:1.5}
 </style>
@@ -42,6 +45,10 @@
     <div class="st-row"><span>Version</span><span id="build">…</span></div>
     <div class="st-row"><span>Running for</span><span id="up">…</span></div>
     <div class="st-row"><span>Playing right now</span><span id="busy">…</span></div>
+    <div class="st-stop">
+      <button class="btn-ghost" id="stopBtn">Stop everything</button>
+      <p id="stopText">Stops playback on every device using Cloud TV, wherever it’s open.</p>
+    </div>
     <div class="st-row"><span>Updates</span><span id="upd">…</span></div>
     <div class="st-update" id="updBox" hidden>
       <p id="updText"></p>
@@ -94,7 +101,8 @@ async function load() {
   catch (e) { set("#build", "The box didn’t answer", "st-bad"); return; }
   set("#build", s.build);
   set("#up", ago(s.up), s.up < 600 ? "st-warn" : "");
-  set("#busy", s.busy ? "Yes" : "No");
+  const devs = s.devices || [];
+  set("#busy", devs.length ? devs.map((d) => d.name).join(", ") : s.busy ? "Just finished" : "Nothing");
   const u = s.update || {};
   if (!u.ready) set("#upd", "Waiting for the box’s first check", "st-warn");
   else if (u.waiting) set("#upd", "An update is ready", "st-warn");
@@ -132,6 +140,15 @@ $("#speedBtn").onclick = async () => {
     else if (r.error) o.textContent = r.error;
     else o.innerHTML = `<span class="st-big">${r.mbps} Mbps</span> &nbsp;${r.mbps >= 25 ? "Plenty for HD and 4K." : r.mbps >= 10 ? "Enough for HD." : "Slow: HD may stutter."}`;
   } catch (e) { o.textContent = "The test didn’t finish. Try again."; }
+  b.disabled = false; load();
+};
+$("#stopBtn").onclick = async () => {
+  const b = $("#stopBtn");
+  b.disabled = true;
+  try {
+    await fetch("/api/stop_everything", { method: "POST" });
+    $("#stopText").textContent = "Stopped. Every device has been told to stop playing.";
+  } catch (e) { $("#stopText").textContent = "The box didn’t answer. Try again."; }
   b.disabled = false; load();
 };
 $("#updBtn").onclick = async () => {

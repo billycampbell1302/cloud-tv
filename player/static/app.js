@@ -882,6 +882,8 @@ function load(url, isHls, isVodHls) {
     });
     hls.on(Hls.Events.MANIFEST_PARSED, () => v.play().catch(() => {}));
     hls.on(Hls.Events.ERROR, (e, d) => {
+      // 410 = stopped from the Status page: stop now, don't play out the buffer
+      if (d.response && d.response.code === 410 && S.playing === m && !m.gone) { m.gone = true; return failover(); }
       if (!d.fatal || S.playing !== m) return;
       if (d.type === Hls.ErrorTypes.NETWORK_ERROR && /manifest|level/i.test(d.details || "")) return failover();
       if (d.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
@@ -1001,9 +1003,13 @@ async function failover(why) {
   clearTimeout(stallTimer);
   clearTimeout(S.midStall);
   const started = $("#video").currentTime > 2;
-  if (started && (m.kind === "live" || m.kind === "movie" || m.kind === "series") && canRecover(m)) return recover(m);
   const acct = await account();
   if (S.playing !== m) return;
+  if (acct.stopped) {
+    teardown();
+    return playerError("Stopped from the Status page", "Everything playing was stopped. Pick something to start watching again.");
+  }
+  if (started && (m.kind === "live" || m.kind === "movie" || m.kind === "series") && canRecover(m)) return recover(m);
   const waits = m.kind === "live" || m.kind === "movie" || m.kind === "series";
   if (waits && slotFull(acct) && acct.refused) {
     if (!m.waitUntil) m.waitUntil = Date.now() + WAIT_MS;
@@ -1121,7 +1127,11 @@ vid.addEventListener("waiting", () => {
   const m = S.playing;
   clearTimeout(S.midStall);
   // frozen part-way through for 20 s: reconnect
-  if (m && vid.currentTime > 2) S.midStall = setTimeout(() => { if (S.playing === m && vid.readyState < 3) failover(); }, 20000);
+  if (m && vid.currentTime > 2) {
+    S.midStall = setTimeout(() => { if (S.playing === m && vid.readyState < 3) failover(); }, 20000);
+    // Safari plays without hls.js: a quick check tells us if it was stopped on purpose
+    setTimeout(async () => { if (S.playing === m && vid.readyState < 3 && (await account()).stopped) failover(); }, 3000);
+  }
 });
 vid.addEventListener("pause", saveProgress);
 vid.addEventListener("ended", () => {

@@ -530,7 +530,7 @@ log = logging.getLogger("cloudtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # Shown on the Status page so problems can be read without a terminal.
-BUILD = "2026-12-10b"
+BUILD = "2026-12-10c"
 STARTED = time.time()
 from collections import deque
 _problems = deque(maxlen=40)
@@ -690,7 +690,59 @@ def api_account():
     running = any(j["proc"].poll() is None for j in _jobs.values())
     d["mine"] = running or now - _activity["fed"] < 75
     d["refused"] = now - _activity["refused"] < 25
+    me = _devs.get(_device())
+    d["stopped"] = bool(me) and me["started"] < _KICK["t"]
     return jsonify(d)
+
+# ---- devices: who is playing, and "Stop everything" ---------------------------
+_KICK = {"t": 0.0}
+_devs = {}            # device id -> {"seen": t, "started": t, "ua": label}
+_START_RE = re.compile(r"^/(play/\d+\.m3u8|api/vodplay|api/catchup)$")
+_FLOW_RE = re.compile(r"^/(play/raw\.m3u8|seg|vod/|movie/|episode/)")
+
+def _ua_label():
+    ua = request.headers.get("User-Agent", "")
+    for k, name in (("Tesla", "Tesla"), ("QtCarBrowser", "Tesla"), ("iPad", "iPad"), ("iPhone", "iPhone"),
+                    ("Android", "Android"), ("Macintosh", "Mac or iPad"), ("Windows", "Windows PC"),
+                    ("CrOS", "Chromebook"), ("Linux", "Computer")):
+        if k in ua:
+            return name
+    return "Browser"
+
+@app.before_request
+def _device_gate():
+    p = request.path
+    starting, flowing = bool(_START_RE.match(p)), bool(_FLOW_RE.match(p))
+    if not (starting or flowing):
+        return
+    d = _devs.setdefault(_device(), {"seen": 0, "started": 0, "ua": ""})
+    d["ua"] = _ua_label()
+    if starting:
+        d["started"] = time.time()
+    elif d["started"] < _KICK["t"]:
+        # this device was playing when "Stop everything" was pressed
+        return Response(b"", status=410, headers={"X-Reason": "stopped", "Cache-Control": "no-store"})
+    d["seen"] = time.time()
+
+def _playing_devices():
+    now = time.time()
+    return [{"name": d["ua"], "ago": int(now - d["seen"])} for d in _devs.values()
+            if now - d["seen"] < 45 and d["started"] >= _KICK["t"]]
+
+@app.route("/api/stop_everything", methods=["POST"])
+def api_stop_everything():
+    _KICK["t"] = time.time()
+    with _jobs_lock:
+        for key, j in list(_jobs.items()):
+            if j["proc"].poll() is None:
+                try:
+                    os.killpg(j["proc"].pid, signal.SIGTERM)
+                except Exception:
+                    pass
+            _jobs.pop(key, None)
+    _activity["t"] = _activity["fed"] = 0.0
+    _event("Stopped everything playing (from the Status page)")
+    return jsonify({"ok": True})
 
 # ---- Status page: what the box is doing, readable from any device -------------
 @app.route("/status")
@@ -704,7 +756,7 @@ def _box_busy():
 @app.route("/api/status")
 def api_status():
     out = {"build": BUILD, "up": int(time.time() - STARTED), "now": int(time.time()),
-           "busy": _box_busy(), "problems": list(_problems)[-15:][::-1]}
+           "busy": _box_busy(), "devices": _playing_devices(), "problems": list(_problems)[-15:][::-1]}
     try:
         r = S.get(f"{PORTAL}/player_api.php", params={"username": USER, "password": PASS}, timeout=12)
         ui = (r.json() or {}).get("user_info", {})
