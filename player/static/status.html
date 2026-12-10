@@ -26,6 +26,8 @@
   .st-speed{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
   .st-speed p{margin:0;color:var(--fog)}
   .st-big{font:600 26px/1 var(--serif);color:var(--mist)}
+  .st-update{margin-top:12px;padding:14px 16px;border-radius:14px;background:rgba(244,184,96,.08);box-shadow:0 0 0 1px rgba(244,184,96,.25)}
+  .st-update p{margin:0 0 12px;color:var(--mist);font-size:14.5px;line-height:1.5}
 </style>
 </head>
 <body>
@@ -40,6 +42,11 @@
     <div class="st-row"><span>Version</span><span id="build">…</span></div>
     <div class="st-row"><span>Running for</span><span id="up">…</span></div>
     <div class="st-row"><span>Playing right now</span><span id="busy">…</span></div>
+    <div class="st-row"><span>Updates</span><span id="upd">…</span></div>
+    <div class="st-update" id="updBox" hidden>
+      <p id="updText"></p>
+      <button class="btn-primary" id="updBtn"><span>Install update now</span></button>
+    </div>
   </section>
 
   <section class="st-card">
@@ -79,6 +86,7 @@ function ago(secs) {
   const d = Math.floor(secs / 86400), h = Math.floor(secs % 86400 / 3600), m = Math.floor(secs % 3600 / 60);
   return d ? `${d} day${d > 1 ? "s" : ""} ${h} hr` : h ? `${h} hr ${m} min` : `${m} min`;
 }
+let lastBuild = null;
 function set(id, text, cls) { const e = $(id); e.textContent = text; e.className = cls || ""; }
 async function load() {
   let s;
@@ -87,6 +95,19 @@ async function load() {
   set("#build", s.build);
   set("#up", ago(s.up), s.up < 600 ? "st-warn" : "");
   set("#busy", s.busy ? "Yes" : "No");
+  const u = s.update || {};
+  if (!u.ready) set("#upd", "Waiting for the box’s first check", "st-warn");
+  else if (u.waiting) set("#upd", "An update is ready", "st-warn");
+  else set("#upd", `Up to date (${u.running})`, "st-good");
+  $("#updBox").hidden = !u.waiting;
+  if (u.waiting) {
+    $("#updText").textContent = u.asked
+      ? "Installing within the next 5 minutes. Anything playing will stop for about a minute while the box restarts."
+      : "It installs by itself when nothing is playing. Install it now and anything playing will stop for about a minute.";
+    $("#updBtn").hidden = !!u.asked;
+  }
+  if (lastBuild && s.build !== lastBuild) { set("#upd", "Updated just now", "st-good"); }
+  lastBuild = s.build;
   const p = s.plan || {};
   if (p.error) { set("#planStatus", p.error, "st-bad"); set("#planUse", "–"); set("#planExp", "–"); }
   else {
@@ -113,7 +134,14 @@ $("#speedBtn").onclick = async () => {
   } catch (e) { o.textContent = "The test didn’t finish. Try again."; }
   b.disabled = false; load();
 };
+$("#updBtn").onclick = async () => {
+  $("#updBtn").disabled = true;
+  try { await fetch("/api/update_now", { method: "POST" }); } catch (e) {}
+  $("#updBtn").disabled = false;
+  load();
+};
 load();
+setInterval(() => { if (!document.hidden) load(); }, 20000);   // shows when the update lands
 </script>
 </body>
 </html>

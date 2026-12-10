@@ -530,7 +530,7 @@ log = logging.getLogger("cloudtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # Shown on the Status page so problems can be read without a terminal.
-BUILD = "2026-12-10a"
+BUILD = "2026-12-10b"
 STARTED = time.time()
 from collections import deque
 _problems = deque(maxlen=40)
@@ -717,12 +717,31 @@ def api_status():
         out["vpn"] = {"ip": j.get("public_ip", ""), "where": ", ".join(x for x in (j.get("city"), j.get("country")) if x)}
     except Exception:
         out["vpn"] = {}
+    try:   # written by the box's updater
+        u = json.load(open(os.path.join(os.environ.get("DATA_DIR", "/data"), "update.json")))
+        out["update"] = {"ready": u.get("ready"), "running": u.get("running"),
+                         "waiting": bool(u.get("ready")) and u.get("ready") != u.get("running"),
+                         "checked": u.get("checked"),
+                         "asked": os.path.exists(os.path.join(os.environ.get("DATA_DIR", "/data"), "update-now"))}
+    except Exception:
+        out["update"] = {}
     try:
         lines = open(os.path.join(os.environ.get("DATA_DIR", "/data"), "events.log")).read().splitlines()
         out["events"] = lines[-15:][::-1]
     except Exception:
         out["events"] = []
     return jsonify(out)
+
+@app.route("/api/update_now", methods=["POST"])
+def api_update_now():
+    """Ask the box to install a waiting update on its next check (within 5
+    minutes), even if something is playing."""
+    try:
+        open(os.path.join(os.environ.get("DATA_DIR", "/data"), "update-now"), "w").write(str(int(time.time())))
+        _event("Update requested from the Status page")
+        return jsonify({"ok": True})
+    except Exception:
+        return jsonify({"ok": False}), 500
 
 @app.route("/api/speedtest", methods=["POST"])
 def api_speedtest():

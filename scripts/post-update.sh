@@ -56,8 +56,24 @@ OnUnitActiveSec=10min
 [Install]
 WantedBy=timers.target"
 
+# --- look for updates every 5 minutes (was 15) -------------------------------
+grep -q "OnUnitActiveSec=5min" /etc/systemd/system/cloud-tv-update.timer 2>/dev/null || new_timer=1
+install_unit cloud-tv-update.timer "[Unit]
+Description=Run cloud-tv self-update every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target"
+
 if [ "$changed" = 1 ]; then
   sudo systemctl daemon-reload
+fi
+if [ "${new_timer:-0}" = 1 ]; then
+  sudo systemctl restart cloud-tv-update.timer >/dev/null 2>&1 || true
 fi
 for t in cloud-tv-backup.timer cloud-tv-vpn.timer; do
   systemctl is-enabled --quiet "$t" 2>/dev/null || sudo systemctl enable --now "$t" >/dev/null 2>&1
