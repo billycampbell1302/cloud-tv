@@ -225,7 +225,7 @@ function checkBedtime() {
   $("#bedtime").hidden = !on;
   if (!on) return false;
   $("#btText").textContent = `Cloud TV is resting until 6:30 in the morning. Sleep well, ${S.profile.name}.`;
-  if (!$("#player").hidden) history.back();
+  if (!$("#player").hidden) leavePlayer();
   return true;
 }
 setInterval(checkBedtime, 60000);
@@ -1009,6 +1009,9 @@ async function failover(why) {
     teardown();
     return playerError("Stopped from the Status page", "Everything playing was stopped. Pick something to start watching again.");
   }
+  // the picture is playing fine: whatever raised this was a false alarm
+  const v = $("#video");
+  if (!v.paused && !v.ended && v.readyState >= 3 && !m.gone) return;
   if (started && (m.kind === "live" || m.kind === "movie" || m.kind === "series") && canRecover(m)) return recover(m);
   const waits = m.kind === "live" || m.kind === "movie" || m.kind === "series";
   if (waits && slotFull(acct) && acct.refused) {
@@ -1050,7 +1053,7 @@ function waitForSlot(m, acct) {
               : "Your TV service says your plan is already in use. If something else is playing, stop it and this will start by itself."}</p>
     <div class="row"><button class="btn-primary" data-e="back"><span>Back</span></button></div>`;
   box.hidden = false; $("#spinner").hidden = true;
-  $('[data-e="back"]', box).onclick = () => history.back();
+  $('[data-e="back"]', box).onclick = leavePlayer;
   const began = Date.now();
   const tick = async () => {
     if (S.playing !== m) return;
@@ -1100,7 +1103,7 @@ function playerError(title, body, retry) {
     ${retry ? '<button class="btn-ghost" data-e="retry">Try again</button>' : live ? '<button class="btn-ghost" data-e="next">Next channel</button>' : ""}
     <button class="btn-primary" data-e="back"><span>Back</span></button></div>`;
   box.hidden = false; $("#spinner").hidden = true;
-  $('[data-e="back"]', box).onclick = () => history.back();
+  $('[data-e="back"]', box).onclick = leavePlayer;
   const r = $('[data-e="retry"]', box); if (r) r.onclick = retry;
   const n = $('[data-e="next"]', box); if (n) n.onclick = () => zap(1);
 }
@@ -1121,7 +1124,7 @@ function closePlayer() {
   else if (S.live) renderLive();   // stars / favourites may have changed
 }
 const vid = $("#video");
-vid.addEventListener("playing", () => { $("#spinner").hidden = true; clearTimeout(stallTimer); clearTimeout(S.midStall); if (S.playing) S.playing.waitUntil = 0; });
+vid.addEventListener("playing", () => { $("#spinner").hidden = true; $("#playerError").hidden = true; clearTimeout(stallTimer); clearTimeout(S.midStall); if (S.playing) S.playing.waitUntil = 0; });
 vid.addEventListener("waiting", () => {
   $("#spinner").hidden = false;
   const m = S.playing;
@@ -1162,7 +1165,11 @@ function showUpNext(m, n) {
   S.upNextClear = clear;
   wake();
 }
-vid.addEventListener("error", () => { if (!hls && S.playing && vid.getAttribute("src")) failover(); });
+vid.addEventListener("error", () => {
+  // only a real error on what's loaded now: a switch can deliver a late error
+  // from the previous source, which used to put up a false "won't play"
+  if (!hls && S.playing && vid.getAttribute("src") && vid.error && vid.error.code !== 1) failover();
+});
 
 /* chrome: hides itself while watching, wakes on any touch */
 function wake() {
@@ -1174,7 +1181,7 @@ function wake() {
   }, 3200);
 }
 ["pointermove", "pointerdown", "keydown"].forEach((ev) => $("#player").addEventListener(ev, wake, { passive: true }));
-$("#backBtn").addEventListener("click", () => history.back());
+$("#backBtn").addEventListener("click", leavePlayer);
 $("#favBtn").addEventListener("click", async () => {
   const m = S.playing;
   if (!m || m.kind !== "live") return;
@@ -1268,13 +1275,26 @@ async function runSearch() {
 
 /* ============================================ history: back = close view */
 function pushView(name) { history.pushState({ v: name }, ""); }
+/* Leave the player. Uses the browser's Back when the player put itself in the
+   history, and closes it directly when it didn't (a home-screen app on iPad
+   can have nothing to go back to, which left Back doing nothing). */
+function leavePlayer() {
+  if ($("#player").hidden) return;
+  if (history.state && history.state.v === "player") {
+    history.back();
+    setTimeout(() => { if (!$("#player").hidden) closePlayer(); }, 450);
+  } else {
+    closePlayer();
+  }
+}
 window.addEventListener("popstate", () => {
   if (!$("#player").hidden) return closePlayer();
   if (!$("#sheet").hidden) return closeSheet();
 });
 document.addEventListener("keydown", (e) => {
   const typing = e.target.matches && e.target.matches("input, textarea");
-  if (e.key === "Escape" && (!$("#player").hidden || !$("#sheet").hidden)) { e.preventDefault(); history.back(); }
+  if (e.key === "Escape" && !$("#player").hidden) { e.preventDefault(); leavePlayer(); }
+  else if (e.key === "Escape" && !$("#sheet").hidden) { e.preventDefault(); history.back(); }
   if (!$("#player").hidden && S.playing && S.playing.kind === "live" && !typing) {
     if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "ChannelUp") { e.preventDefault(); zap(-1); }
     if (e.key === "ArrowDown" || e.key === "PageDown" || e.key === "ChannelDown") { e.preventDefault(); zap(1); }

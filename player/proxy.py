@@ -530,7 +530,7 @@ log = logging.getLogger("cloudtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # Shown on the Status page so problems can be read without a terminal.
-BUILD = "2026-12-10c"
+BUILD = "2026-12-10d"
 STARTED = time.time()
 from collections import deque
 _problems = deque(maxlen=40)
