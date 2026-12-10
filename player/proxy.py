@@ -34,7 +34,7 @@ from datetime import timedelta
 from urllib.parse import quote, urlsplit
 
 import requests
-from flask import (Flask, Response, request, jsonify, send_from_directory,
+from flask import (Flask, Response, request, jsonify, send_from_directory, has_request_context,
                    send_file, abort, session, redirect)
 
 PORTAL = os.environ.get("IPTV_PORTAL", "").rstrip("/")
@@ -530,7 +530,7 @@ log = logging.getLogger("cloudtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # Shown on the Status page so problems can be read without a terminal.
-BUILD = "2026-12-04c"
+BUILD = "2026-12-10a"
 STARTED = time.time()
 from collections import deque
 _problems = deque(maxlen=40)
@@ -624,7 +624,7 @@ def _hls_fail(e, what):
 
 @app.route("/play/<int:stream_id>.m3u8")
 def play(stream_id):
-    _stop_all()   # one stream at a time: the plan allows a single connection
+    _stop_all()   # this device's previous film stops; other devices are left alone
     url = f"{PORTAL}/live/{quote(USER, safe='')}/{quote(PASS, safe='')}/{stream_id}.m3u8"
     try:
         return Response(_manifest(url), mimetype="application/vnd.apple.mpegurl",
@@ -830,10 +830,26 @@ def _media(kind, vid, url, tracks=False):
         MEDIA[k] = m
     return m
 
+def _device():
+    """Which device is asking (a random id the app keeps in a cookie)."""
+    try:
+        return request.cookies.get("ctdev", "")[:40] if has_request_context() else ""
+    except Exception:
+        return ""
+
 def _stop_all(keep=None):
+    """Free the plan for a new stream from THIS device: stop this device's own
+    copies, plus any nobody has fetched for 20 s (a device that went away).
+    Another device's film that is still being watched is left alone; if the
+    plan has no room, the provider turns the new stream away and the app says
+    the plan is in use somewhere else."""
+    me, now = _device(), time.time()
     with _jobs_lock:
         for key, j in list(_jobs.items()):
             if key == keep:
+                continue
+            mine = not me or not j.get("dev") or j.get("dev") == me
+            if not mine and now - j["last"] < 20 and j["proc"].poll() is None:
                 continue
             p = j["proc"]
             if p.poll() is None:
@@ -889,7 +905,7 @@ def _remux(kind, vid, start, url, m):
                 "-hls_flags", "independent_segments+temp_file", idx]
         errlog = open(os.path.join(d, "ffmpeg.log"), "wb")
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errlog, start_new_session=True)
-        _jobs[key] = {"proc": proc, "dir": d, "last": time.time()}
+        _jobs[key] = {"proc": proc, "dir": d, "last": time.time(), "dev": _device()}
         expect = 0.0 if kind == "ts" else max(0.0, float(m.get("dur") or 0) - start)
         threading.Thread(target=_finish, args=(key, d, proc, expect), daemon=True).start()
         log.info("remux start %s (video %s, audio %s track %s of %s, from %ss)", key, m.get("v") or "?", m.get("a") or "?", m.get("aidx"), m.get("langs"), int(start))

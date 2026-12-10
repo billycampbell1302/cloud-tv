@@ -18,6 +18,11 @@ const ICON = {
 /* Apple devices (Safari/WebKit) get their own built-in HLS player: mature, and it decodes
    HEVC. Everywhere else hls.js, which is solid on growing playlists, where Chrome's
    newer built-in HLS can fail to parse segments. */
+// A random id for this device, so stopping or starting something here never
+// cuts off a film someone is watching on another device.
+if (!/(^|;\s*)ctdev=/.test(document.cookie)) {
+  document.cookie = `ctdev=${Math.random().toString(36).slice(2)}${Date.now().toString(36)}; max-age=31536000; path=/; samesite=lax${location.protocol === "https:" ? "; secure" : ""}`;
+}
 const NATIVE_HLS = /Apple/.test(navigator.vendor || "") &&
                    !!document.createElement("video").canPlayType("application/vnd.apple.mpegurl");
 
