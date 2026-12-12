@@ -39,6 +39,7 @@ const S = {
   live: null, vod: { movies: null, shows: null },
   prog: {}, favs: {}, hidden: {}, genre: "All", liveShown: [],
   playing: null, resume: 0, offset: 0, total: 0,
+  liveMode: "list",
 };
 let hls = null, saveTimer = null, heroTimer = null, idleTimer = null, stallTimer = null, toastTimer = null;
 
@@ -265,6 +266,66 @@ async function toggleFav(kind, it) {
   return on;
 }
 
+/* ==================================================== arrange favourites
+   Drag the handle (or use the arrows) to put favourite channels or My list
+   in your own order. Saved per profile on the box. */
+function arrange(kind, items) {
+  const box = $("#arrange"), list = $("#arrList");
+  $("#arrTitle").textContent = kind === "live" ? "Arrange favourite channels" : "Arrange My list";
+  list.innerHTML = "";
+  for (const it of items) {
+    const li = h("li", "arr-item", `<span class="arr-grip" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01"/></svg></span>
+      <span class="arr-logo">${it.logo ? imgTag(it.logo, 80, "", it.name) : `<span class="initials">${esc(initials(it.name))}</span>`}</span>
+      <span class="arr-name">${it.num ? `<i>${it.num}</i>` : ""}${esc(it.name)}</span>
+      <button class="icon-btn arr-up" aria-label="Move ${esc(it.name)} up"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+      <button class="icon-btn arr-down" aria-label="Move ${esc(it.name)} down"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>`);
+    li.dataset.id = it.id;
+    const flash = () => { li.classList.add("moved"); setTimeout(() => li.classList.remove("moved"), 300); };
+    $(".arr-up", li).onclick = () => { if (li.previousElementSibling) { list.insertBefore(li, li.previousElementSibling); flash(); } };
+    $(".arr-down", li).onclick = () => { if (li.nextElementSibling) { list.insertBefore(li.nextElementSibling, li); flash(); } };
+    const grip = $(".arr-grip", li);
+    grip.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      li.classList.add("dragging");
+      // follow the pointer at page level: moving the row in the list would
+      // otherwise drop the drag
+      const move = (ev) => {
+        if (ev.pointerId !== e.pointerId) return;
+        ev.preventDefault();
+        const sibs = [...list.children].filter((x) => x !== li);
+        const after = sibs.find((x) => { const r = x.getBoundingClientRect(); return ev.clientY < r.top + r.height / 2; });
+        if (after) { if (li.nextElementSibling !== after) list.insertBefore(li, after); }
+        else if (list.lastElementChild !== li) list.appendChild(li);
+        const r = list.getBoundingClientRect();             // scroll the list near its edges
+        if (ev.clientY < r.top + 40) list.scrollTop -= 12; else if (ev.clientY > r.bottom - 40) list.scrollTop += 12;
+      };
+      const up = (ev) => {
+        if (ev.pointerId !== e.pointerId) return;
+        li.classList.remove("dragging");
+        window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); window.removeEventListener("pointercancel", up);
+      };
+      window.addEventListener("pointermove", move, { passive: false });
+      window.addEventListener("pointerup", up); window.addEventListener("pointercancel", up);
+    });
+    list.appendChild(li);
+  }
+  box.hidden = false;
+  document.body.classList.add("locked");
+  const close = () => { box.hidden = true; if ($("#player").hidden && $("#sheet").hidden) document.body.classList.remove("locked"); };
+  $("#arrCancel").onclick = close;
+  $("#arrSave").onclick = async () => {
+    const ids = [...list.children].map((li) => li.dataset.id);
+    try {
+      S.favs = await (await fetch(api("/api/favs_order"), { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind, ids }) })).json();
+    } catch (e) { return toast("Couldn’t save the order. Try again."); }
+    close();
+    toast("Order saved");
+    if (kind === "live") renderLive();
+    else { S.vod[kind === "movie" ? "movies" : "shows"] = null; loadVod(S.tab); }
+  };
+}
+
 /* ========================================================== Tesla mode */
 function applyTesla(on) {
   document.body.classList.toggle("tesla", on);
@@ -315,6 +376,7 @@ function showStatus(title, body) {
 const SECTIONS = ["Entertainment", "Movies", "Music", "Sports", "News", "Kids", "Documentaries"];
 const CHIPS = ["Entertainment", "Movies", "Sports", "Kids", "News", "Documentaries", "Music"];
 
+S.liveMode = LS.get("liveMode") === "grid" ? "grid" : "list";
 async function loadLive() {
   $("#topbar").classList.add("solid");
   if (S.live) { renderLive(); return; }
@@ -336,12 +398,23 @@ function renderLive() {
   const q = $("#search").value.trim().toLowerCase();
   const list = q ? S.live.filter((c) => c.name.toLowerCase().includes(q) || String(c.num || "") === q) : S.live;
   const favList = list.filter((c) => isFav("live", c.key));
+  const fo = (c) => { const f = S.favs["live:" + c.key]; return f && Number.isInteger(f.o) ? f.o : 1e6; };
+  favList.sort((a, b) => fo(a) - fo(b));     // your order (Sky order for any not yet arranged)
   const counts = {};
   for (const c of list) counts[c.g] = (counts[c.g] || 0) + 1;
   if (S.genre === "Favourites" && !favList.length) S.genre = "All";
 
   const rail = $("#genreRail");
   rail.innerHTML = "";
+  const modes = h("div", "live-mode");
+  modes.setAttribute("role", "group"); modes.setAttribute("aria-label", "View");
+  for (const [k, label] of [["list", "Channels"], ["grid", "TV guide"]]) {
+    const mb = h("button", S.liveMode === k ? "on" : "", label);
+    mb.setAttribute("aria-pressed", S.liveMode === k ? "true" : "false");
+    mb.addEventListener("click", () => { S.liveMode = k; LS.set("liveMode", k); renderLive(); });
+    modes.appendChild(mb);
+  }
+  rail.appendChild(modes);
   const chips = ["All", ...(favList.length ? ["Favourites"] : []), ...CHIPS];
   for (const g of chips) {
     const n = g === "All" ? list.length : g === "Favourites" ? favList.length : counts[g] || 0;
@@ -372,10 +445,17 @@ function renderLive() {
     showStatus(q ? `No channels match “${q}”` : "No channels here", q ? "Try a shorter search, or a channel number." : "");
     return;
   }
+  $("#liveView").classList.toggle("grid-mode", S.liveMode === "grid");
+  if (S.liveMode === "grid") return renderGrid(S.liveShown);
   const queue = [];
   for (const [g, items] of sections) {
     const sec = h("section", "guide-section");
     sec.innerHTML = `<h2>${esc(g)}</h2>`;
+    if (g === "Favourites" && items.length > 1) {
+      const ab = h("button", "arr-open", "Arrange");
+      ab.addEventListener("click", () => arrange("live", items.map((c) => ({ id: c.key, name: c.name, logo: c.logo, num: c.num }))));
+      $("h2", sec).appendChild(ab);
+    }
     guide.appendChild(sec);
     for (const c of items) queue.push([sec, c]);
   }
@@ -397,6 +477,134 @@ function renderLive() {
 function initials(name) {
   return (name || "").replace(/\b(hd|fhd|uhd|4k|sd|uk|us)\b/gi, "").trim().split(/\s+/).slice(0, 2).map((w) => w.charAt(0)).join("").toUpperCase();
 }
+/* ============================================================ TV guide grid
+   Sky-style: channels down the side, the next hours across, a line at the
+   current time. Programme data is fetched only for rows that come into view. */
+const EG = { from: 0, to: 0, px: 0, data: new Map(), sched: new Map(), q: new Set(), t: 0, io: null, nowTimer: 0 };
+const egX = (t) => (t - EG.from) / 1800 * EG.px;
+function renderGrid(chans) {
+  const guide = $("#guide");
+  const now = Date.now() / 1000;
+  EG.px = document.body.classList.contains("tesla") ? 300 : innerWidth < 700 ? 170 : 230;
+  EG.from = Math.floor(now / 1800) * 1800 - 1800;          // half an hour back
+  EG.to = EG.from + 9 * 3600;
+  const W = egX(EG.to);
+  let times = "";
+  for (let t = EG.from; t < EG.to; t += 1800) times += `<span style="left:${egX(t)}px">${hhmm(t)}</span>`;
+  guide.innerHTML = `<div class="eg" id="eg">
+      <div class="eg-head"><div class="eg-corner">${new Date().toLocaleDateString("en-GB", { weekday: "long" })}</div>
+        <div class="eg-times" style="width:${W}px">${times}</div></div>
+      <div class="eg-body" style="--w:${W}px"><div class="eg-now" aria-hidden="true"></div></div>
+    </div>
+    <div class="eg-pop" id="egPop" hidden></div>`;
+  const eg = $("#eg"), body = $(".eg-body", eg);
+  if (EG.io) EG.io.disconnect();
+  EG.io = new IntersectionObserver((es) => {
+    for (const e of es) if (e.isIntersecting) { EG.io.unobserve(e.target); egWant(e.target.dataset.id); }
+    egFlush();
+  }, { root: eg, rootMargin: "400px 0px" });
+  let i = 0;
+  const step = () => {
+    const frag = document.createDocumentFragment();
+    const end = Math.min(chans.length, i + (i === 0 ? 40 : 160));
+    for (; i < end; i++) frag.appendChild(egRow(chans[i]));
+    body.appendChild(frag);
+    if (i < chans.length) requestAnimationFrame(step);
+  };
+  step();
+  const placeNow = () => {
+    const x = egX(Date.now() / 1000);
+    eg.style.setProperty("--now", x + "px");
+    $$(".eg-prog", eg).forEach((b) => egState(b));
+  };
+  placeNow();
+  clearInterval(EG.nowTimer); EG.nowTimer = setInterval(() => { if ($("#eg")) placeNow(); else clearInterval(EG.nowTimer); }, 30000);
+  requestAnimationFrame(() => { eg.scrollLeft = Math.max(0, egX(now) - 160); });
+}
+function egRow(c) {
+  const r = h("div", "eg-row");
+  r.dataset.id = c.id;
+  const ch = h("button", "eg-ch", `<span class="eg-num">${c.num || ""}</span>
+      <span class="eg-logo">${c.logo ? imgTag(c.logo, 90, "", c.name) : `<span class="initials">${esc(initials(c.name))}</span>`}</span>
+      <span class="eg-name">${esc(c.name)}</span>`);
+  ch.setAttribute("aria-label", `Watch ${c.name}`);
+  ch.addEventListener("click", () => playLive(c));
+  const progs = h("div", "eg-progs");
+  r.append(ch, progs);
+  r._c = c;
+  const have = EG.data.get(String(c.id));
+  if (have && Date.now() - have.at < 600000) egFill(r); else EG.io.observe(r);
+  return r;
+}
+function egWant(id) { EG.q.add(id); }
+function egFlush() {
+  clearTimeout(EG.t);
+  EG.t = setTimeout(async () => {
+    const ids = [...EG.q].slice(0, 40);
+    ids.forEach((x) => EG.q.delete(x));
+    if (!ids.length) return;
+    try {
+      const d = await getJSON("/api/epg_grid?ids=" + ids.join(","));
+      for (const id of ids) EG.data.set(id, { at: Date.now(), list: d[id] || [] });
+    } catch (e) { for (const id of ids) EG.data.set(id, { at: Date.now() - 540000, list: [] }); }
+    // recorded channels: earlier programmes to catch up on
+    const rows = ids.map((id) => document.querySelector(`.eg-row[data-id="${id}"]`)).filter(Boolean);
+    await Promise.all(rows.filter((r) => r._c && r._c.arch && !EG.sched.has(String(r._c.archId || r._c.id))).map(async (r) => {
+      const sid = String(r._c.archId || r._c.id);
+      try { EG.sched.set(sid, await getJSON("/api/schedule?id=" + sid)); } catch (e) { EG.sched.set(sid, []); }
+    }));
+    rows.forEach(egFill);
+    if (EG.q.size) egFlush();
+  }, 60);
+}
+function egFill(r) {
+  const c = r._c, box = $(".eg-progs", r);
+  const now = Date.now() / 1000;
+  let list = (EG.data.get(String(c.id)) || {}).list || [];
+  if (c.arch) {
+    const past = (EG.sched.get(String(c.archId || c.id)) || []).filter((p) => p.end > EG.from && p.end <= now + 60);
+    const first = list.length ? list[0].start : Infinity;
+    list = [...past.filter((p) => p.end <= first + 60).map((p) => ({ ...p, catchup: p.archive })), ...list];
+  }
+  list = list.filter((p) => p.end > EG.from && p.start < EG.to).sort((a, b) => a.start - b.start);
+  if (!list.length) { box.innerHTML = `<div class="eg-empty">No guide information</div>`; return; }
+  box.innerHTML = "";
+  let last = EG.from;
+  for (const p of list) {
+    const st = Math.max(p.start, EG.from, last), en = Math.min(p.end, EG.to);
+    if (en <= st) continue;
+    const b = h("button", "eg-prog", `<b>${esc(p.title || "Programme")}</b><span>${hhmm(p.start)}–${hhmm(p.end)}</span>`);
+    b.style.left = egX(st) + "px";
+    b.style.width = Math.max(4, egX(en) - egX(st) - 3) + "px";
+    b._p = p; b._c = c;
+    egState(b);
+    b.addEventListener("click", () => egTap(b));
+    box.appendChild(b);
+    last = en;
+  }
+}
+function egState(b) {
+  const p = b._p, now = Date.now() / 1000;
+  b.classList.toggle("now", p.start <= now && p.end > now);
+  b.classList.toggle("past", p.end <= now);
+  b.classList.toggle("can-catchup", p.end <= now && !!p.catchup);
+}
+function egTap(b) {
+  const p = b._p, c = b._c, now = Date.now() / 1000;
+  if (p.start <= now && p.end > now) return playLive(c);
+  const pop = $("#egPop");
+  const when = `${new Date(p.start * 1000).toLocaleDateString("en-GB", { weekday: "short" })} ${hhmm(p.start)}–${hhmm(p.end)}`;
+  const action = p.end <= now && p.catchup ? '<button class="btn-primary" data-a="cu"><span>Watch from the start</span></button>'
+    : p.end <= now ? "" : `<button class="btn-ghost" data-a="live">Watch ${esc(c.name)} now</button>`;
+  pop.innerHTML = `<button class="icon-btn eg-x" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <p class="eg-pch">${esc(c.name)} · ${when}</p><h3>${esc(p.title || "Programme")}</h3>
+    ${p.desc ? `<p class="eg-pdesc">${esc(p.desc)}</p>` : ""}<div class="eg-pact">${action}</div>`;
+  pop.hidden = false;
+  $(".eg-x", pop).onclick = () => (pop.hidden = true);
+  const cu = $('[data-a="cu"]', pop); if (cu) cu.onclick = () => { pop.hidden = true; startCatchup(c, p); };
+  const lv = $('[data-a="live"]', pop); if (lv) lv.onclick = () => { pop.hidden = true; playLive(c); };
+}
+
 function chRow(c) {
   const playing = S.playing && S.playing.kind === "live" && S.playing.key === c.key;
   const b = h("button", "ch" + (playing ? " playing" : ""));
@@ -504,6 +712,12 @@ function renderVod(kind, rails) {
     sec.innerHTML = `<h2>${esc(cleanTitle(r.title))}</h2>`;
     const items = r.items.filter((it) => !isHidden(it));
     if (!items.length) continue;
+    if (/my list/i.test(r.title) && items.length > 1) {
+      const ab = h("button", "arr-open", "Arrange");
+      const fk = kind === "movies" ? "movie" : "series";
+      ab.addEventListener("click", () => arrange(fk, items.map((it) => ({ id: it.id, name: it.name, logo: it.logo }))));
+      $("h2", sec).appendChild(ab);
+    }
     const strip = h("div", "strip");
     for (const it of items) strip.appendChild(poster(it));
     sec.appendChild(strip);
@@ -849,6 +1063,7 @@ async function startPlaying(m, pos) {
   const wasOpen = !P.hidden;
   if (wasOpen) saveProgress();
   S.playing = m; S.resume = pos || 0; S.offset = 0; S.total = 0; S.vodKey = "";
+  subsLoad("");
   setChrome(m);
   $("#playerError").hidden = true;
   $$(".ch.playing").forEach((e) => e.classList.remove("playing"));
@@ -875,6 +1090,7 @@ async function startPlaying(m, pos) {
       }
       S.offset = r.offset || 0;
       S.vodKey = ((r.url || "").match(/\/vod\/([^/]+)\//) || [])[1] || "";
+      subsLoad(r.subs || "");
       S.resume = r.seek || 0;
       load(r.url, true, true);
     } else {
@@ -1154,6 +1370,7 @@ function closePlayer() {
   teardown(true);
   try { navigator.sendBeacon ? navigator.sendBeacon("/api/stop") : fetch("/api/stop", { method: "POST", keepalive: true }); } catch (e) {}
   vbShow(false);
+  subsLoad("");
   const P = $("#player");
   P.hidden = true; P.classList.remove("guide-open", "idle");
   $("#srcMenu").hidden = true;
@@ -1354,6 +1571,73 @@ function seekTo(at) {
       if (!VB.drag) vbDraw();
     }));
 })();
+
+/* ---- subtitles ------------------------------------------------------------
+   The box writes English subtitles next to the film as it prepares it. We
+   read that file every few seconds and add the new lines to one text track
+   (a video can't lose tracks, so the same one is reused and emptied). */
+const SUBS = { track: null, url: "", seen: 0, timer: 0 };
+const subsKey = () => "subs:" + (S.profile ? S.profile.id : "");
+const subsWanted = () => !!LS.get(subsKey());
+function subsTrack() {
+  if (!SUBS.track) { SUBS.track = vid.addTextTrack("subtitles", "English", "en"); }
+  return SUBS.track;
+}
+function subsClear() {
+  const t = SUBS.track; if (!t) return;
+  const mode = t.mode; t.mode = "hidden";
+  while (t.cues && t.cues.length) t.removeCue(t.cues[0]);
+  t.mode = mode;
+}
+function vttTime(x) {
+  const p = x.trim().split(":").map(Number);
+  return p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : p[0] * 60 + p[1];
+}
+async function subsPoll() {
+  clearTimeout(SUBS.timer);
+  if (!SUBS.url || !subsWanted()) return;
+  const url = SUBS.url;
+  try {
+    const txt = await (await fetch(url, { cache: "no-store" })).text();
+    if (SUBS.url !== url) return;
+    const blocks = txt.replace(/\r/g, "").split(/\n\n+/).filter((b) => b.includes("-->"));
+    const done = blocks.length > 0 && txt.endsWith("\n\n");
+    const upto = done ? blocks.length : blocks.length - 1;      // the last one may still be being written
+    const t = subsTrack();
+    for (let i = SUBS.seen; i < upto; i++) {
+      const lines = blocks[i].split("\n");
+      const at = lines.findIndex((l) => l.includes("-->"));
+      const [a, b] = lines[at].split("-->");
+      const text = lines.slice(at + 1).join("\n").replace(/<[^>]+>/g, "").trim();
+      if (text) {
+        try {
+          const c = new VTTCue(vttTime(a), vttTime(b.trim().split(" ")[0]), text);
+          c.snapToLines = false; c.line = 82; c.align = "center";   // clear of the controls
+          t.addCue(c);
+        } catch (e) {}
+      }
+    }
+    SUBS.seen = Math.max(SUBS.seen, upto);
+  } catch (e) {}
+  SUBS.timer = setTimeout(subsPoll, 5000);
+}
+function subsLoad(url) {
+  SUBS.url = url; SUBS.seen = 0; clearTimeout(SUBS.timer);
+  subsClear();
+  const b = $("#vbSubs");
+  b.hidden = !url;
+  b.setAttribute("aria-pressed", url && subsWanted() ? "true" : "false");
+  if (SUBS.track) SUBS.track.mode = url && subsWanted() ? "showing" : "hidden";
+  if (url && subsWanted()) { subsTrack().mode = "showing"; subsPoll(); }
+}
+$("#vbSubs").addEventListener("click", () => {
+  const on = !subsWanted();
+  LS.set(subsKey(), on);
+  $("#vbSubs").setAttribute("aria-pressed", on ? "true" : "false");
+  subsTrack().mode = on ? "showing" : "hidden";
+  if (on) subsPoll(); else clearTimeout(SUBS.timer);
+  toast(on ? "Subtitles on" : "Subtitles off");
+});
 
 /* chrome: hides itself while watching, wakes on any touch */
 function wake() {

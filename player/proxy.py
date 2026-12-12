@@ -537,7 +537,7 @@ log = logging.getLogger("cloudtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # Shown on the Status page so problems can be read without a terminal.
-BUILD = "2026-12-12b"
+BUILD = "2026-12-12d"
 STARTED = time.time()
 from collections import deque
 _problems = deque(maxlen=40)
@@ -917,7 +917,7 @@ def _probe(url):
     track, avoiding commentary / audio-description tracks."""
     try:
         out = subprocess.run(["ffprobe", "-v", "error", "-user_agent", UA,
-                              "-show_entries", "format=duration:stream=index,codec_type,codec_name:stream_tags=language,title",
+                              "-show_entries", "format=duration:stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=forced,hearing_impaired",
                               "-of", "json", url], capture_output=True, timeout=30)
         err = (out.stderr or b"").decode("utf-8", "replace")
         m = re.search(r"Server returned (\d{3})|HTTP error (\d{3})", err)
@@ -935,7 +935,20 @@ def _probe(url):
         extra = any(w in title for w in ("commentary", "description", "descriptive", " ad", "narrat"))
         return (0 if english else 1 if lang in ("", "und") else 2, 1 if extra else 0, x.get("index", 99))
     pick = sorted(auds, key=score)[0] if auds else None
+    # English subtitles, if any are text (picture-based ones can't be shown in a browser)
+    TEXT_SUBS = ("subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text")
+    def sscore(x):
+        t = {k.lower(): str(v).lower() for k, v in (x.get("tags") or {}).items()}
+        dp = x.get("disposition") or {}
+        forced = dp.get("forced") == 1 or "forced" in t.get("title", "")
+        sdh = dp.get("hearing_impaired") == 1 or "sdh" in t.get("title", "")
+        return (1 if forced else 0, 1 if sdh else 0, x.get("index", 99))
+    subs = [x for x in st if x.get("codec_type") == "subtitle" and x.get("codec_name") in TEXT_SUBS
+            and ((x.get("tags") or {}).get("language", "").lower() in ("eng", "en", "english")
+                 or "english" in str((x.get("tags") or {}).get("title", "")).lower())]
+    spick = sorted(subs, key=sscore)[0] if subs else None
     return {"v": next((x.get("codec_name", "") for x in st if x.get("codec_type") == "video"), ""),
+            "sidx": spick.get("index") if spick else None,
             "a": pick.get("codec_name", "") if pick else "",
             "aidx": pick.get("index") if pick else None,
             "langs": [((x.get("tags") or {}).get("language") or "?") for x in auds],
@@ -944,20 +957,20 @@ def _probe(url):
 def _media(kind, vid, url, tracks=False):
     k = f"{kind}:{vid}"
     m = MEDIA.get(k) or {}
-    if m.get("v") and (not tracks or m.get("probed")):
+    if m.get("v") and (not tracks or (m.get("probed") and "sidx" in m)):
         return m
     ev = _probing.get(k)
     if ev:                                  # being inspected already (e.g. on opening its page)
         ev.wait(35)
         m = MEDIA.get(k) or {}
-        if m.get("v") and (not tracks or m.get("probed")):
+        if m.get("v") and (not tracks or (m.get("probed") and "sidx" in m)):
             return m
     ev = _probing[k] = threading.Event()
     try:
         pr = _probe(url)
         m = MEDIA.get(k) or {}
         if pr.get("v") or pr.get("probed"):
-            m = {**m, **{k2: v2 for k2, v2 in pr.items() if v2 not in ("", None, 0.0) or k2 in ("aidx", "probed")}}
+            m = {**m, **{k2: v2 for k2, v2 in pr.items() if v2 not in ("", None, 0.0) or k2 in ("aidx", "sidx", "probed")}}
             if not m.get("dur"):
                 m["dur"] = pr.get("dur", 0)
             MEDIA[k] = m
@@ -1003,7 +1016,7 @@ def _touch(d):
     except Exception:
         pass
 
-def _remux(kind, vid, start, url, m):
+def _remux(kind, vid, start, url, m, subs=True):
     prefix = {"movie": "movie", "episode": "ep", "ts": "ts"}[kind]
     key = f"{prefix}-{int(vid)}-{int(start)}"
     d = os.path.join(REMUX_DIR, key)
@@ -1040,6 +1053,11 @@ def _remux(kind, vid, start, url, m):
                 "-hls_fmp4_init_filename", "init.mp4",
                 "-hls_segment_filename", os.path.join(d, "seg%05d.m4s"),
                 "-hls_flags", "independent_segments+temp_file", idx]
+        if subs and isinstance(m.get("sidx"), int) and kind != "ts":
+            # English subtitles written alongside, as they arrive (same start point,
+            # so they line up with the picture)
+            cmd += ["-map", f"0:{m['sidx']}", "-c:s", "webvtt", "-flush_packets", "1",
+                    "-f", "webvtt", os.path.join(d, "subs.vtt")]
         errlog = open(os.path.join(d, "ffmpeg.log"), "wb")
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errlog, start_new_session=True)
         _jobs[key] = {"proc": proc, "dir": d, "last": time.time(), "dev": _device(), "t0": time.time()}
@@ -1104,7 +1122,7 @@ def api_prepare():
         return jsonify({"ok": False})
     k = f"{kind}:{vid}"
     m = MEDIA.get(k) or {}
-    if m.get("probed") or k in _probing:
+    if (m.get("probed") and "sidx" in m) or k in _probing:
         return jsonify({"ok": True})
     try:
         url, ext = _vod_url(kind, vid)
@@ -1170,11 +1188,12 @@ def api_vodplay():
             _stop_all()
             _touch(os.path.join(REMUX_DIR, full))
             return jsonify({"mode": "hls", "url": f"/vod/{full}/index.m3u8", "offset": 0,
-                            "seek": start, "duration": m.get("dur", 0), "hint": hint})
+                            "seek": start, "duration": m.get("dur", 0), "hint": hint,
+                            "subs": f"/vod/{full}/subs.vtt" if os.path.exists(os.path.join(REMUX_DIR, full, "subs.vtt")) else ""})
     if start > 0:   # the copy starts at the keyframe before this, so aim a little early
         start = max(0, start - 3)
     for attempt in (1, 2):
-        key, d = _remux(kind, vid, start, url, m)
+        key, d = _remux(kind, vid, start, url, m, subs=(attempt == 1))   # a bad subtitle track never stops a film
         if _wait_ready(key, d, timeout=35 if attempt == 1 else 45):
             break
         try:
@@ -1188,10 +1207,11 @@ def api_vodplay():
             return jsonify({"error": "This title won't start right now.", "reason": "offline"}), 502
         time.sleep(4)      # give your TV service a moment to let go of the last request
     return jsonify({"mode": "hls", "url": f"/vod/{key}/index.m3u8", "offset": start,
-                    "duration": m.get("dur", 0), "hint": hint})
+                    "duration": m.get("dur", 0), "hint": hint,
+                    "subs": f"/vod/{key}/subs.vtt" if os.path.exists(os.path.join(d, "subs.vtt")) else ""})
 
 _KEY_RE = re.compile(r"^(movie|ep|ts)-\d+-\d+$")
-_FILE_RE = re.compile(r"^(init\.mp4|seg\d{5}\.m4s)$")
+_FILE_RE = re.compile(r"^(init\.mp4|seg\d{5}\.m4s|subs\.vtt)$")
 
 @app.route("/vod/<key>/index.m3u8")
 def vod_index(key):
@@ -1222,6 +1242,10 @@ def vod_file(key, fname):
     j = _jobs.get(key)
     if j:
         j["last"] = time.time()
+    if fname == "subs.vtt":          # still growing while the film is prepared
+        r = send_file(path, mimetype="text/vtt", max_age=0, conditional=False)
+        r.headers["Cache-Control"] = "no-store"
+        return r
     return send_file(path, mimetype="video/mp4" if fname.endswith(".mp4") else "video/iso.segment",
                      max_age=3600, conditional=True)
 
@@ -1480,6 +1504,30 @@ def _epg_one(sid):
     except Exception:
         return []
 
+def _grid_one(sid):
+    """The next several hours for one channel (for the TV guide grid)."""
+    def b():
+        d = _api("get_short_epg", stream_id=sid, limit=14) or {}
+        out = []
+        for e in (d.get("epg_listings") or []):
+            st = int(e.get("start_timestamp") or 0)
+            en = int(e.get("stop_timestamp") or e.get("end_timestamp") or 0)
+            if st and en > st:
+                out.append({"title": _b64(e.get("title", "")).strip(),
+                            "desc": _b64(e.get("description", "")).strip()[:320],
+                            "start": st, "end": en})
+        out.sort(key=lambda x: x["start"])
+        return out
+    try:
+        return _cached(f"grid:{sid}", 900, b)
+    except Exception:
+        return []
+
+@app.route("/api/epg_grid")
+def api_epg_grid():
+    ids = [i for i in request.args.get("ids", "").split(",") if i.isdigit()][:40]
+    return jsonify(dict(zip(ids, _EPG_POOL.map(_grid_one, ids))))
+
 @app.route("/api/epg")
 def api_epg():
     ids = [i for i in request.args.get("ids", "").split(",") if i.isdigit()][:40]
@@ -1737,9 +1785,15 @@ def api_favs():
     with _io_lock:
         favs = _load_favs(pid)
         if d.get("on", True):
+            prev = favs.get(key) or {}
             favs[key] = {"kind": kind, "id": cid, "name": str(d.get("name", ""))[:120],
                          "logo": d.get("logo", ""), "cat": d.get("cat", ""), "t": int(time.time()),
                          "series": kind == "series"}
+            orders = [f["o"] for f in favs.values() if f.get("kind") == kind and isinstance(f.get("o"), int)]
+            if "o" in prev:
+                favs[key]["o"] = prev["o"]
+            elif orders:                       # you've put these in order: new ones go last
+                favs[key]["o"] = max(orders) + 1
         else:
             favs.pop(key, None)
         try:
@@ -1751,6 +1805,33 @@ def api_favs():
         except Exception:
             pass
     return jsonify(favs)
+
+@app.route("/api/favs_order", methods=["POST"])
+def api_favs_order():
+    """Save the order you arranged your favourites in (channels, or My list)."""
+    pid = _pid()
+    d = request.get_json(force=True, silent=True) or {}
+    kind, ids = d.get("kind"), d.get("ids") or []
+    if kind not in ("movie", "series", "live") or not isinstance(ids, list):
+        return jsonify({"error": "bad order"}), 400
+    with _io_lock:
+        favs = _load_favs(pid)
+        for i, cid in enumerate(ids[:2000]):
+            k = f"{kind}:{cid}"
+            if k in favs:
+                favs[k]["o"] = i
+        try:
+            tmp = _fav_path(pid) + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(favs, f)
+            os.replace(tmp, _fav_path(pid))
+        except Exception:
+            pass
+    return jsonify(favs)
+
+def _fav_sort(f):
+    """Your order first (if you've arranged them), otherwise newest first."""
+    return (0, f["o"], 0) if isinstance(f.get("o"), int) else (1, 0, -f.get("t", 0))
 
 # ---- "Not for me": hidden from recommendations and rails, per profile ---------
 def _hid_path(pid):
@@ -1826,8 +1907,7 @@ def _reco(kind, pid):
     rails = []
     if cont:
         rails.append({"title": "▶ Continue Watching", "items": cont})
-    favs = sorted((f for f in _load_favs(pid).values() if f.get("kind") == want),
-                  key=lambda f: f.get("t", 0), reverse=True)
+    favs = sorted((f for f in _load_favs(pid).values() if f.get("kind") == want), key=_fav_sort)
     if favs:
         mine = []
         for f in favs:

@@ -141,6 +141,7 @@
         </button>
         <span class="vb-time"><span id="vbNow">0:00</span> / <span id="vbTotal">0:00</span></span>
         <span class="vb-gap"></span>
+        <button id="vbSubs" class="icon-btn glass" aria-label="Subtitles" aria-pressed="false" hidden><span class="cc">CC</span></button>
         <button id="vbPip" class="icon-btn glass" aria-label="Picture in picture" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="6" rx="1"/></svg>
         </button>
@@ -172,6 +173,13 @@
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <!-- PIN pad -->
+  <div id="arrange" class="arrange" role="dialog" aria-modal="true" aria-labelledby="arrTitle" hidden>
+    <div class="arr-card">
+      <header><h2 id="arrTitle">Arrange favourites</h2><p>Drag to reorder, or use the arrows.</p></header>
+      <ol id="arrList" class="arr-list"></ol>
+      <footer><button class="btn-ghost" id="arrCancel">Cancel</button><button class="btn-primary" id="arrSave"><span>Save order</span></button></footer>
+    </div>
+  </div>
   <div id="pinPad" class="pin" role="dialog" aria-modal="true" aria-labelledby="pinTitle" hidden>
     <div class="pin-card">
       <h2 id="pinTitle">Enter PIN</h2>
