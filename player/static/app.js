@@ -718,6 +718,16 @@ function setPlayButton(it, d) {
   } else if (pr && pr.done) { label = "Play again"; }
   btn.innerHTML = ICON.play + `<span>${esc(label)}</span>`;
   btn.onclick = action;
+  // get the box ready while you read the page, so Play starts sooner
+  let target = null;
+  if (!it.series) target = { kind: "movie", id: it.id };
+  else if (pr && pr.ep_id && !pr.done) target = { kind: "episode", id: pr.ep_id };
+  else if (pr && pr.done) { const n = nextEpisode((d && d.seasons) || [], pr.ep_id); if (n) target = { kind: "episode", id: n.ep.id }; }
+  else if (d && d.seasons && d.seasons[0] && d.seasons[0].episodes[0]) target = { kind: "episode", id: d.seasons[0].episodes[0].id };
+  if (target && target.id && S.prepared !== target.kind + target.id) {
+    S.prepared = target.kind + target.id;
+    fetch(`/api/prepare?kind=${target.kind}&id=${encodeURIComponent(target.id)}`, { method: "POST" }).catch(() => {});
+  }
 }
 const epLabel = (s, e) => (s ? "S" + s : "") + (e ? " E" + e : "");
 function nextEpisode(seasons, epId) {
@@ -897,6 +907,7 @@ function load(url, isHls, isVodHls) {
   }
   clearInterval(saveTimer);
   saveTimer = setInterval(saveProgress, 10000);
+  vbShow(!!m && m.kind !== "live" && vbTotal() > 0);
 }
 
 /* ---- start over & catch-up (channels the provider records) ---- */
@@ -961,7 +972,10 @@ async function drawEarlier() {
 /* a channel version that doesn't start within 12 s counts as dead */
 function armStall(m) {
   clearTimeout(stallTimer);
-  stallTimer = setTimeout(() => { if (S.playing === m && $("#video").readyState < 3) failover(); }, 12000);
+  // films are already waiting on the box when they get here, but a slow TV
+  // service can still take a while for the first picture: be patient
+  const wait = m && m.kind !== "live" ? 30000 : 12000;
+  stallTimer = setTimeout(() => { if (S.playing === m && $("#video").readyState < 3) failover(); }, wait);
 }
 function nextSource(m) {
   if (!m || m.kind !== "live") return -1;
@@ -1014,6 +1028,11 @@ async function failover(why) {
   const v = $("#video");
   if (!v.paused && !v.ended && v.readyState >= 3 && !m.gone) return;
   if (started && (m.kind === "live" || m.kind === "movie" || m.kind === "series") && canRecover(m)) return recover(m);
+  if (!started && (m.kind === "movie" || m.kind === "series") && !m.retried && !(slotFull(acct) && acct.refused)) {
+    m.retried = true;
+    toast("Still loading. Trying again…");
+    return setTimeout(() => { if (S.playing === m) startPlaying(m, S.resume); }, 3000);
+  }
   const waits = m.kind === "live" || m.kind === "movie" || m.kind === "series";
   if (waits && slotFull(acct) && acct.refused) {
     if (!m.waitUntil) m.waitUntil = Date.now() + WAIT_MS;
@@ -1112,6 +1131,7 @@ function closePlayer() {
   if (S.upNextClear) S.upNextClear();
   teardown(true);
   try { navigator.sendBeacon ? navigator.sendBeacon("/api/stop") : fetch("/api/stop", { method: "POST", keepalive: true }); } catch (e) {}
+  vbShow(false);
   const P = $("#player");
   P.hidden = true; P.classList.remove("guide-open", "idle");
   $("#srcMenu").hidden = true;
@@ -1205,13 +1225,112 @@ vid.addEventListener("error", () => {
   if (!hls && S.playing && vid.getAttribute("src") && vid.error && vid.error.code !== 1) failover();
 });
 
+/* ---- films, episodes & catch-up: our own time bar ------------------------
+   The video's built-in bar can only show the part the box has prepared so
+   far (and Safari calls that "Live Broadcast"). This one always shows the
+   whole length. Jumping into a prepared part is instant; anywhere else, the
+   box starts preparing from that point. */
+const VB = { on: false, drag: false };
+function fmtT(x) {
+  x = Math.max(0, Math.floor(x || 0));
+  const h = Math.floor(x / 3600), mm = Math.floor(x % 3600 / 60), ss = String(x % 60).padStart(2, "0");
+  return h ? `${h}:${String(mm).padStart(2, "0")}:${ss}` : `${mm}:${ss}`;
+}
+function vbTotal() {
+  if (S.total > 0) return S.total;
+  return isFinite(vid.duration) && vid.duration > 0 && !S.offset ? vid.duration : 0;
+}
+const vbAbs = () => S.offset + (vid.currentTime || 0);
+function vbReadyEnd() {                     // furthest point prepared, in film time
+  let e = 0;
+  try { const sk = vid.seekable; if (sk && sk.length) e = sk.end(sk.length - 1); } catch (x) {}
+  return S.offset + (isFinite(e) ? e : 0);
+}
+function vbShow(on) {
+  VB.on = on;
+  $("#vodBar").hidden = !on;
+  vid.controls = !on;
+  if (on) vbDraw();
+}
+function vbDraw(preview) {
+  if (!VB.on) return;
+  const T = vbTotal(); if (!T) return;
+  const at = preview != null ? preview : vbAbs();
+  const pct = (x) => Math.max(0, Math.min(100, x / T * 100));
+  $("#vbDone").style.width = pct(at) + "%";
+  $("#vbKnob").style.left = pct(at) + "%";
+  const r0 = pct(S.offset), r1 = pct(vbReadyEnd());
+  $("#vbReady").style.left = r0 + "%";
+  $("#vbReady").style.width = Math.max(0, r1 - r0) + "%";
+  $("#vbNow").textContent = fmtT(at);
+  $("#vbTotal").textContent = fmtT(T);
+  const tr = $("#vbTrack");
+  tr.setAttribute("aria-valuemax", Math.round(T)); tr.setAttribute("aria-valuenow", Math.round(at));
+  tr.setAttribute("aria-valuetext", `${fmtT(at)} of ${fmtT(T)}`);
+  const pb = $("#vbPlay");
+  pb.classList.toggle("paused", vid.paused);
+  pb.setAttribute("aria-label", vid.paused ? "Play" : "Pause");
+}
+function seekTo(at) {
+  const m = S.playing, T = vbTotal();
+  if (!m || !T) return;
+  at = Math.max(0, Math.min(T - 2, at));
+  const rel = at - S.offset;
+  if (rel >= 0 && at <= vbReadyEnd() - 1.5) {             // already prepared: jump
+    vid.currentTime = rel;
+    return vbDraw();
+  }
+  if (m.kind === "catchup") return toast("That part isn’t ready yet. Try a little earlier.");
+  $("#spinner").hidden = false;                            // prepare from there
+  vbDraw(at);
+  startPlaying(m, Math.floor(at));
+}
+(function vbWire() {
+  const tr = $("#vbTrack"), tip = $("#vbTip");
+  const at = (e) => { const r = tr.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * vbTotal(); };
+  const preview = (x) => { vbDraw(x); tip.hidden = false; tip.style.left = (x / vbTotal() * 100) + "%"; tip.textContent = fmtT(x); };
+  const done = () => { VB.drag = false; tr.classList.remove("drag"); tip.hidden = true; };
+  tr.addEventListener("pointerdown", (e) => {
+    if (!vbTotal()) return;
+    VB.drag = true; tr.classList.add("drag");
+    try { tr.setPointerCapture(e.pointerId); } catch (x) {}
+    preview(at(e));
+  });
+  tr.addEventListener("pointermove", (e) => { if (VB.drag) preview(at(e)); });
+  tr.addEventListener("pointerup", (e) => { if (!VB.drag) return; const x = at(e); done(); seekTo(x); });
+  tr.addEventListener("pointercancel", () => { done(); vbDraw(); });
+  tr.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft") { e.preventDefault(); e.stopPropagation(); seekTo(vbAbs() - 10); }
+    if (e.key === "ArrowRight") { e.preventDefault(); e.stopPropagation(); seekTo(vbAbs() + 30); }
+  });
+  $("#vbPlay").addEventListener("click", () => {
+    const m = S.playing;
+    if (vid.paused) { if (m) m.autoPaused = false; vid.play().catch(() => {}); } else vid.pause();
+    vbDraw();
+  });
+  $("#vbBack").addEventListener("click", () => seekTo(vbAbs() - 10));
+  $("#vbFwd").addEventListener("click", () => seekTo(vbAbs() + 30));
+  $("#vbFull").addEventListener("click", () => {
+    const P = $("#player");
+    if (document.fullscreenElement || document.webkitFullscreenElement) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    else if (P.requestFullscreen) P.requestFullscreen().catch(() => {});
+    else if (P.webkitRequestFullscreen) P.webkitRequestFullscreen();
+    else if (vid.webkitEnterFullscreen) vid.webkitEnterFullscreen();
+  });
+  ["timeupdate", "progress", "play", "pause", "durationchange"].forEach((ev) =>
+    vid.addEventListener(ev, () => {
+      if (!VB.on && ev === "durationchange" && S.playing && S.playing.kind !== "live" && vbTotal() > 0) vbShow(true);
+      if (!VB.drag) vbDraw();
+    }));
+})();
+
 /* chrome: hides itself while watching, wakes on any touch */
 function wake() {
   const P = $("#player");
   P.classList.remove("idle");
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
-    if (!P.classList.contains("guide-open") && $("#srcMenu").hidden && !vid.paused) P.classList.add("idle");
+    if (!P.classList.contains("guide-open") && $("#srcMenu").hidden && !vid.paused && !VB.drag) P.classList.add("idle");
   }, 3200);
 }
 ["pointermove", "pointerdown", "keydown"].forEach((ev) => $("#player").addEventListener(ev, wake, { passive: true }));
@@ -1332,6 +1451,11 @@ document.addEventListener("keydown", (e) => {
   if (!$("#player").hidden && S.playing && S.playing.kind === "live" && !typing) {
     if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "ChannelUp") { e.preventDefault(); zap(-1); }
     if (e.key === "ArrowDown" || e.key === "PageDown" || e.key === "ChannelDown") { e.preventDefault(); zap(1); }
+  }
+  if (VB.on && !$("#player").hidden && !typing && e.target.id !== "vbTrack") {
+    if (e.key === "ArrowLeft") { e.preventDefault(); seekTo(vbAbs() - 10); }
+    if (e.key === "ArrowRight") { e.preventDefault(); seekTo(vbAbs() + 30); }
+    if (e.key === " " && !e.target.matches("button")) { e.preventDefault(); $("#vbPlay").click(); }
   }
   if (e.key === "/" && !typing && $("#player").hidden) { e.preventDefault(); $("#search").focus(); }
 });

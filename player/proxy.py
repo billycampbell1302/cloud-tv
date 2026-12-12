@@ -530,7 +530,7 @@ log = logging.getLogger("cloudtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # Shown on the Status page so problems can be read without a terminal.
-BUILD = "2026-12-10e"
+BUILD = "2026-12-12a"
 STARTED = time.time()
 from collections import deque
 _problems = deque(maxlen=40)
@@ -828,7 +828,24 @@ REMUX_DIR = os.path.join(os.environ.get("DATA_DIR", "/data"), "remux")
 REMUX_MAX_BYTES = int(os.environ.get("REMUX_MAX_GB", "15")) * 1024 ** 3
 _jobs = {}
 _jobs_lock = threading.Lock()
-MEDIA = {}   # "movie:ID"/"episode:ID" -> {"v","a","dur"}
+MEDIA = {}   # "movie:ID"/"episode:ID" -> {"v","a","dur", + probe results}
+_MEDIA_FILE = os.path.join(os.environ.get("DATA_DIR", "/data"), "media.json")
+try:
+    MEDIA.update(json.load(open(_MEDIA_FILE)))
+except Exception:
+    pass
+_media_lock = threading.Lock()
+_probing = {}   # key -> Event, so a film is never inspected twice at once
+
+def _save_media():
+    try:
+        with _media_lock:
+            data = json.dumps(dict(list(MEDIA.items())[-5000:]))
+        tmp = _MEDIA_FILE + ".tmp"
+        open(tmp, "w").write(data)
+        os.replace(tmp, _MEDIA_FILE)
+    except Exception:
+        pass
 
 def _movie_ext(vid):
     ext = VOD_EXT.get(str(vid))
@@ -858,7 +875,10 @@ def _note_media(kind, vid, info):
     except (TypeError, ValueError):
         dur = 0.0
     if v or a or dur:
-        MEDIA[f"{kind}:{vid}"] = {"v": v, "a": a, "dur": dur}
+        k = f"{kind}:{vid}"
+        old = MEDIA.get(k) or {}
+        # never throw away what inspecting the file taught us (audio track etc.)
+        MEDIA[k] = {**{"v": v, "a": a, "dur": dur}, **{x: y for x, y in old.items() if y not in ("", None, 0, 0.0)}}
 
 def _probe(url):
     """Read the file's tracks (one short connection). Picks the English audio
@@ -892,14 +912,28 @@ def _probe(url):
 def _media(kind, vid, url, tracks=False):
     k = f"{kind}:{vid}"
     m = MEDIA.get(k) or {}
-    if not m.get("v") or (tracks and not m.get("probed")):
+    if m.get("v") and (not tracks or m.get("probed")):
+        return m
+    ev = _probing.get(k)
+    if ev:                                  # being inspected already (e.g. on opening its page)
+        ev.wait(35)
+        m = MEDIA.get(k) or {}
+        if m.get("v") and (not tracks or m.get("probed")):
+            return m
+    ev = _probing[k] = threading.Event()
+    try:
         pr = _probe(url)
+        m = MEDIA.get(k) or {}
         if pr.get("v") or pr.get("probed"):
             m = {**m, **{k2: v2 for k2, v2 in pr.items() if v2 not in ("", None, 0.0) or k2 in ("aidx", "probed")}}
             if not m.get("dur"):
                 m["dur"] = pr.get("dur", 0)
-        MEDIA[k] = m
-    return m
+            MEDIA[k] = m
+            _save_media()
+        return m
+    finally:
+        ev.set()
+        _probing.pop(k, None)
 
 def _device():
     """Which device is asking (a random id the app keeps in a cookie)."""
@@ -1027,6 +1061,28 @@ def _wait_ready(key, d, timeout=30):
         time.sleep(0.4)
     return False
 
+@app.route("/api/prepare", methods=["POST"])
+def api_prepare():
+    """Opening a film's page: inspect the file now (one short connection), so
+    pressing Play goes straight to fetching it. Skipped while anything plays:
+    the plan only has room for one stream."""
+    kind = "movie" if request.args.get("kind") == "movie" else "episode"
+    vid = request.args.get("id", "")
+    if not vid.isdigit() or _box_busy():
+        return jsonify({"ok": False})
+    k = f"{kind}:{vid}"
+    m = MEDIA.get(k) or {}
+    if m.get("probed") or k in _probing:
+        return jsonify({"ok": True})
+    try:
+        url, ext = _vod_url(kind, vid)
+    except Exception:
+        return jsonify({"ok": False})
+    if ext.lower() in DIRECT_EXT and m.get("v") in ("h264", "avc", "avc1") and m.get("a") in ("aac", "mp3"):
+        return jsonify({"ok": True})                      # plays directly; nothing to inspect
+    threading.Thread(target=_media, args=(kind, vid, url, True), daemon=True).start()
+    return jsonify({"ok": True})
+
 @app.route("/api/vodstate")
 def api_vodstate():
     """How far the box has got preparing a film, and how fast (seconds of
@@ -1085,15 +1141,20 @@ def api_vodplay():
                             "seek": start, "duration": m.get("dur", 0), "hint": hint})
     if start > 0:   # the copy starts at the keyframe before this, so aim a little early
         start = max(0, start - 3)
-    key, d = _remux(kind, vid, start, url, m)
-    if not _wait_ready(key, d):
+    for attempt in (1, 2):
+        key, d = _remux(kind, vid, start, url, m)
+        if _wait_ready(key, d, timeout=35 if attempt == 1 else 45):
+            break
         try:
             tail = open(os.path.join(d, "ffmpeg.log"), "rb").read()[-300:].decode(errors="ignore")
         except Exception:
             tail = ""
-        log.warning("remux %s produced nothing: %s", key, tail.replace(PASS, "***") if PASS else tail)
+        log.warning("remux %s produced nothing (try %d): %s", key, attempt, tail.replace(PASS, "***") if PASS else tail)
         _stop_all()
-        return jsonify({"error": "This title won't start right now.", "reason": "offline"}), 502
+        shutil.rmtree(d, ignore_errors=True)
+        if attempt == 2:
+            return jsonify({"error": "This title won't start right now.", "reason": "offline"}), 502
+        time.sleep(4)      # give your TV service a moment to let go of the last request
     return jsonify({"mode": "hls", "url": f"/vod/{key}/index.m3u8", "offset": start,
                     "duration": m.get("dur", 0), "hint": hint})
 
