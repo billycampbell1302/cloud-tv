@@ -641,6 +641,7 @@ async function openSheet(it) {
   $("#sheetMeta").innerHTML = metaHTML({ rating: it.rating, cat: it.cat });
   $("#sheetPlot").textContent = it.plot || "";
   $("#sheetCast").textContent = "";
+  $("#sheetTrailer").hidden = true;
   $("#sheetSeasons").innerHTML = ""; $("#sheetEpisodes").innerHTML = "";
   const amb = $("#sheetAmbient"), bd = $("#sheetBackdrop");
   amb.src = it.logo ? img(it.logo, 200) : ""; amb.hidden = !it.logo;
@@ -660,6 +661,11 @@ async function openSheet(it) {
   $("#sheetMeta").innerHTML = metaHTML({ ...d, rating: d.rating || it.rating, cat: it.cat });
   if (d.plot) $("#sheetPlot").textContent = d.plot;
   if (d.cast) $("#sheetCast").textContent = "Starring " + d.cast.split(",").slice(0, 5).map((s) => s.trim()).join(", ");
+  if (d.trailer && /^[\w-]{11}$/.test(d.trailer)) {
+    const t = $("#sheetTrailer");
+    t.href = "https://www.youtube.com/watch?v=" + d.trailer;
+    t.hidden = false;
+  }
   if (it.series) renderSeasons(it, d.seasons || []);
   setPlayButton(it, d);
 }
@@ -759,10 +765,21 @@ function closeSheet() { $("#sheet").hidden = true; sheetItem = null; if ($("#pla
 $$("#sheet [data-close]").forEach((e) => e.addEventListener("click", () => history.back()));
 
 /* ============================================================= player */
+/* Versions of channels that failed recently (for anyone in the house): start
+   on one that works instead of waiting for a dead one to time out. */
+S.srcBad = new Set();
+async function refreshSrcBad() {
+  try { S.srcBad = new Set(await getJSON("/api/srcbad")); } catch (e) {}
+}
+refreshSrcBad();
+setInterval(() => { if (!document.hidden) refreshSrcBad(); }, 5 * 60000);
 function playLive(c) {
+  const sources = c.sources || [{ id: c.id, label: "HD" }];
+  let src = sources.findIndex((x) => !S.srcBad.has(x.id));
+  if (src < 0) src = 0;
   startPlaying({ kind: "live", id: c.id, key: c.key, name: c.name, cat: c.cat, num: c.num, logo: c.logo,
                  arch: c.arch || 0, archId: c.archId || null, ch: c,
-                 sources: c.sources || [{ id: c.id, label: "HD" }], src: 0, dead: [] }, 0);
+                 sources, src, dead: [] }, 0);
 }
 function playMovie(it, resume) {
   const pr = S.prog[progKey(it)];
@@ -1041,6 +1058,11 @@ async function failover(why) {
   }
   if (m.kind === "live") {
     if (!m.dead.includes(m.src)) m.dead.push(m.src);
+    const bad = m.sources[m.src] && m.sources[m.src].id;
+    if (bad && !slotFull(acct)) {          // tell the box, so nobody else waits for it
+      S.srcBad.add(bad);
+      fetch(`/api/srcbad?id=${encodeURIComponent(bad)}`, { method: "POST" }).catch(() => {});
+    }
     const n = nextSource(m);
     if (n >= 0) return switchSource(n, true);
   }
@@ -1310,6 +1332,15 @@ function seekTo(at) {
   });
   $("#vbBack").addEventListener("click", () => seekTo(vbAbs() - 10));
   $("#vbFwd").addEventListener("click", () => seekTo(vbAbs() + 30));
+  const pipOK = document.pictureInPictureEnabled || (vid.webkitSupportsPresentationMode && vid.webkitSupportsPresentationMode("picture-in-picture"));
+  $("#vbPip").hidden = !pipOK;
+  $("#vbPip").addEventListener("click", () => {
+    try {
+      if (document.pictureInPictureElement) document.exitPictureInPicture();
+      else if (vid.requestPictureInPicture) vid.requestPictureInPicture().catch(() => {});
+      else vid.webkitSetPresentationMode(vid.webkitPresentationMode === "picture-in-picture" ? "inline" : "picture-in-picture");
+    } catch (e) {}
+  });
   $("#vbFull").addEventListener("click", () => {
     const P = $("#player");
     if (document.fullscreenElement || document.webkitFullscreenElement) (document.exitFullscreen || document.webkitExitFullscreen).call(document);

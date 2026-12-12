@@ -521,8 +521,15 @@ def api_series_info():
             "genre": raw.get("genre", ""),
             "year": str(raw.get("releaseDate") or raw.get("release_date") or "")[:4],
             "cast": raw.get("cast", ""), "rating": raw.get("rating", ""),
-            "cover": raw.get("cover", ""), "backdrop": bd[0] if bd else ""}
+            "cover": raw.get("cover", ""), "backdrop": bd[0] if bd else "",
+            "trailer": _trailer(raw)}
     return jsonify({"info": raw, "meta": meta, "seasons": seasons})
+
+def _trailer(info):
+    """YouTube id from the provider's trailer field (an id or a full link)."""
+    t = str((info or {}).get("youtube_trailer") or (info or {}).get("trailer") or "").strip()
+    m = re.search(r"(?:v=|youtu\.be/|embed/)([\w-]{11})", t) or re.fullmatch(r"([\w-]{11})", t)
+    return m.group(1) if m else ""
 
 # ---- LIVE playback (HLS, rewritten) -----------------------------------------
 import logging, subprocess, shutil, signal
@@ -530,7 +537,7 @@ log = logging.getLogger("cloudtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # Shown on the Status page so problems can be read without a terminal.
-BUILD = "2026-12-12a"
+BUILD = "2026-12-12b"
 STARTED = time.time()
 from collections import deque
 _problems = deque(maxlen=40)
@@ -622,14 +629,39 @@ def _hls_fail(e, what):
     return Response("#EXTM3U\n", status=502, mimetype="application/vnd.apple.mpegurl",
                     headers={"X-Reason": reason, "X-Upstream": str(code), "Cache-Control": "no-store"})
 
+# Versions of channels that didn't work recently, shared by every device, so
+# nobody waits for a dead version again: the app starts on a working one.
+_src_bad = {}          # stream id -> when it last failed
+SRC_BAD_FOR = 6 * 3600
+
+def _mark_src(stream_id, ok):
+    if ok:
+        _src_bad.pop(int(stream_id), None)
+    else:
+        _src_bad[int(stream_id)] = time.time()
+
+@app.route("/api/srcbad", methods=["GET", "POST"])
+def api_srcbad():
+    if request.method == "POST":           # the app saw no picture from this version
+        sid = request.args.get("id", "")
+        if sid.isdigit():
+            _mark_src(sid, False)
+        return jsonify({"ok": True})
+    now = time.time()
+    return jsonify([k for k, t in list(_src_bad.items()) if now - t < SRC_BAD_FOR])
+
 @app.route("/play/<int:stream_id>.m3u8")
 def play(stream_id):
     _stop_all()   # this device's previous film stops; other devices are left alone
     url = f"{PORTAL}/live/{quote(USER, safe='')}/{quote(PASS, safe='')}/{stream_id}.m3u8"
     try:
-        return Response(_manifest(url), mimetype="application/vnd.apple.mpegurl",
+        body = _manifest(url)
+        _mark_src(stream_id, True)
+        return Response(body, mimetype="application/vnd.apple.mpegurl",
                         headers={"Cache-Control": "no-store"})
     except Exception as e:
+        if isinstance(e, Upstream) and e.reason != "refused":   # off air / not found, not "plan busy"
+            _mark_src(stream_id, False)
         return _hls_fail(e, f"live {stream_id}")
 
 @app.route("/play/raw.m3u8")
@@ -1419,7 +1451,7 @@ def api_vod_info():
                 "cast": info.get("cast") or info.get("actors") or "",
                 "director": info.get("director", ""),
                 "cover": info.get("movie_image") or info.get("cover_big") or "",
-                "backdrop": bd[0] if bd else ""}
+                "backdrop": bd[0] if bd else "", "trailer": _trailer(info)}
     try:
         return jsonify(_cached(f"vodinfo:{vid}", 86400, b))
     except Exception as e:
